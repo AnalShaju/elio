@@ -2,7 +2,7 @@ import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
 import { getChatReply } from "./sarvam.js";
-import { getBrain } from "./brain/index.js";
+import { ensureUser, getRecentMessages, saveMessage } from "./supabase.js";
 
 dotenv.config();
 
@@ -10,11 +10,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-
-// In-memory history: chatId → last 20 messages [{ role, content }, ...]
-const conversations = {};
-
-const MAX_MESSAGES = 20;
+const MAX_HISTORY = 20;
 
 if (!BOT_TOKEN || !WEBHOOK_URL) {
   console.error("Missing TELEGRAM_BOT_TOKEN or WEBHOOK_URL in .env");
@@ -26,26 +22,15 @@ if (!process.env.SARVAM_API_KEY) {
   process.exit(1);
 }
 
-if (!process.env.SARVAM_API_URL) {
-  console.warn("SARVAM_API_URL not set — using default Sarvam endpoint");
-}
-
-try {
-  getBrain();
-} catch (err) {
-  console.error("Brain load failed:", err.message);
-  process.exit(1);
-}
-
 const bot = new Telegraf(BOT_TOKEN);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function getTypingDelay(text) {
   return Math.min(2500, Math.max(600, text.length * 45));
 }
 
-async function sendAsMultipleBubbles(ctx, reply) {
+async function sendBubbles(ctx, reply) {
   const bubbles = reply.split("|").map((b) => b.trim()).filter(Boolean);
 
   for (let i = 0; i < bubbles.length; i++) {
@@ -62,19 +47,24 @@ bot.on("voice", async (ctx) => {
 
 bot.on("text", async (ctx) => {
   const chatId = ctx.chat.id;
-  const history = conversations[chatId] || [];
+  const userMessage = ctx.message.text;
 
   try {
-    const reply = await getChatReply(ctx.message.text, history);
+    await ensureUser(
+      chatId,
+      ctx.from.first_name,
+      ctx.from.username
+    );
 
-    const updated = [
-      ...history,
-      { role: "user", content: ctx.message.text },
-      { role: "assistant", content: reply },
-    ];
-    conversations[chatId] = updated.slice(-MAX_MESSAGES);
+    await saveMessage(chatId, "user", userMessage);
 
-    await sendAsMultipleBubbles(ctx, reply);
+    const history = await getRecentMessages(chatId, MAX_HISTORY);
+    const previousHistory = history.slice(0, -1);
+    const reply = await getChatReply(userMessage, previousHistory);
+
+    await saveMessage(chatId, "assistant", reply);
+
+    await sendBubbles(ctx, reply);
   } catch (err) {
     console.error("Error:", err.message);
     await ctx.reply("oops brain froze 😅 try again in a sec?");
@@ -84,7 +74,7 @@ bot.on("text", async (ctx) => {
 const app = express();
 
 app.get("/", (req, res) => {
-  res.send("Elio bot is running!");
+  res.send("Elio is running!");
 });
 
 app.use(bot.webhookCallback(WEBHOOK_PATH));
@@ -92,7 +82,7 @@ app.use(bot.webhookCallback(WEBHOOK_PATH));
 const server = app.listen(PORT, async () => {
   const webhookUrl = `${WEBHOOK_URL}${WEBHOOK_PATH}`;
   await bot.telegram.setWebhook(webhookUrl);
-  console.log(`Elio running on port ${PORT} (brain: Sarvam 30B)`);
+  console.log(`Elio running on port ${PORT}`);
   console.log(`Webhook: ${webhookUrl}`);
 });
 

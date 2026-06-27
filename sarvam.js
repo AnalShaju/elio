@@ -1,17 +1,24 @@
 import dotenv from "dotenv";
-import { getBrain } from "./brain/index.js";
+import { readFileSync } from "fs";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
 
 dotenv.config();
 
-const API_URL =
-  process.env.SARVAM_API_URL || "https://api.sarvam.ai/v1/chat/completions";
+// Read the brain prompt once when the server starts.
+// If brain/brain.md is missing, this throws immediately and the server won't start.
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const SYSTEM_PROMPT = readFileSync(join(__dirname, "brain/brain.md"), "utf-8").trim();
+
+const API_URL = process.env.SARVAM_API_URL || "https://api.sarvam.ai/v1/chat/completions";
 const MODEL = "sarvam-30b";
 const TIMEOUT_MS = 30000;
 
+// Remove lines the LLM sometimes adds that shouldn't appear in replies.
+// Joins multiple lines into bubbles separated by |.
 function cleanReply(raw) {
-  const text = raw.trim();
-
-  const lines = text
+  const lines = raw
+    .trim()
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => {
@@ -23,7 +30,7 @@ function cleanReply(raw) {
       return true;
     });
 
-  if (!lines.length) return "";
+  if (lines.length === 0) return "";
   if (lines.length === 1) return lines[0];
   return lines.join(" | ");
 }
@@ -36,7 +43,7 @@ export async function getChatReply(userMessage, history = []) {
   }
 
   const messages = [
-    { role: "system", content: getBrain() },
+    { role: "system", content: SYSTEM_PROMPT },
     ...history,
     { role: "user", content: userMessage },
   ];
@@ -63,9 +70,7 @@ export async function getChatReply(userMessage, history = []) {
     if (err.name === "TimeoutError") {
       throw new Error("Sarvam API timed out — try again");
     }
-    throw new Error(
-      `Sarvam API unreachable — check internet and SARVAM_API_URL (${err.message})`
-    );
+    throw new Error(`Sarvam API unreachable (${err.message})`);
   }
 
   if (!response.ok) {
