@@ -35,15 +35,22 @@ function cleanReply(raw) {
   return lines.join(" | ");
 }
 
-export async function getChatReply(userMessage, history = []) {
+export async function getChatReply(userMessage, history = [], memories = []) {
   const apiKey = process.env.SARVAM_API_KEY;
 
   if (!apiKey) {
     throw new Error("SARVAM_API_KEY is missing in .env");
   }
 
+  let systemContent = SYSTEM_PROMPT;
+
+  if (memories.length > 0) {
+    const memoryList = memories.map((item) => `- ${item}`).join("\n");
+    systemContent += `\n\nThings you remember about this user:\n${memoryList}`;
+  }
+
   const messages = [
-    { role: "system", content: SYSTEM_PROMPT },
+    { role: "system", content: systemContent },
     ...history,
     { role: "user", content: userMessage },
   ];

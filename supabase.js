@@ -38,7 +38,7 @@ export async function ensureUser(chatId, name, username) {
     });
 
     if (error) throw error;
-    return;
+    return true;
   }
 
   const { error } = await supabase
@@ -51,6 +51,21 @@ export async function ensureUser(chatId, name, username) {
     .eq("chat_id", id);
 
   if (error) throw error;
+  return false;
+}
+
+export async function getUserName(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("users")
+    .select("name")
+    .eq("chat_id", id)
+    .maybeSingle();
+
+  if (error) throw error;
+
+  return data?.name?.trim() || null;
 }
 
 export async function saveMessage(chatId, role, content) {

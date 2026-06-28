@@ -2,7 +2,13 @@ import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
 import { getChatReply } from "./sarvam.js";
-import { ensureUser, getRecentMessages, saveMessage } from "./supabase.js";
+import { retrieveMemory, saveConversation } from "./memory.js";
+import {
+  ensureUser,
+  getRecentMessages,
+  getUserName,
+  saveMessage,
+} from "./supabase.js";
 
 dotenv.config();
 
@@ -12,13 +18,10 @@ const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
 const MAX_HISTORY = 20;
 
-if (!BOT_TOKEN || !WEBHOOK_URL) {
-  console.error("Missing TELEGRAM_BOT_TOKEN or WEBHOOK_URL in .env");
-  process.exit(1);
-}
-
-if (!process.env.SARVAM_API_KEY) {
-  console.error("Missing SARVAM_API_KEY in .env");
+if (!BOT_TOKEN || !WEBHOOK_URL || !process.env.SARVAM_API_KEY) {
+  console.error(
+    "Missing TELEGRAM_BOT_TOKEN, WEBHOOK_URL, or SARVAM_API_KEY in .env"
+  );
   process.exit(1);
 }
 
@@ -30,44 +33,212 @@ function getTypingDelay(text) {
   return Math.min(2500, Math.max(600, text.length * 45));
 }
 
-async function sendBubbles(ctx, reply) {
-  const bubbles = reply.split("|").map((b) => b.trim()).filter(Boolean);
+function isNameQuestion(text) {
+  let q = text.trim().toLowerCase();
 
-  for (let i = 0; i < bubbles.length; i++) {
+  if (q.endsWith("?") || q.endsWith(".")) {
+    q = q.slice(0, -1).trim();
+  }
+
+  return (
+    q === "what's my name" ||
+    q === "whats my name" ||
+    q === "what is my name" ||
+    q === "do you know my name" ||
+    q === "tell me my name"
+  );
+}
+
+function formatNameReply(name) {
+  if (!name) {
+    return "I don't know your name yet.";
+  }
+
+  return Math.random() < 0.5
+    ? `your name is ${name} 😊`
+    : `you're ${name}.`;
+}
+
+const VOICE_NOTE_BUBBLE =
+  "oh and one thing! 🎧\ni work with text for now —\nvoice notes coming soon!";
+
+const VOICE_REPLY = [
+  "oops didn't catch that 😅",
+  "i can't hear voice notes just yet",
+  "type it out and i'm all ears! 🎧",
+];
+
+const PHOTO_REPLY = [
+  "a photo! 📸",
+  "can't see images just yet",
+  "describe it to me though! 😊",
+];
+
+const VIDEO_REPLY = [
+  "oh a video! 🎬",
+  "can't watch those yet sadly",
+  "tell me about it! 😄",
+];
+
+const FILE_REPLY = [
+  "got a file!",
+  "can't open those yet 😅",
+  "just paste the text and i'll help! 📝",
+];
+
+const ERROR_REPLY = [
+  "ugh my bad 😅",
+  "something glitched on my end",
+  "try again? i promise i'll behave 😄",
+];
+
+function buildWelcomeReply(name) {
+  const parts = [
+    "hey, i'm elio 👋",
+    "your personal ai assistant, right here in telegram",
+  ];
+
+  if (name) {
+    parts.push(`hey ${name}, good to meet you`);
+  } else {
+    parts.push("what should i call you?");
+  }
+
+  parts.push(VOICE_NOTE_BUBBLE);
+  return parts.join(" | ");
+}
+
+async function sendSequence(ctx, messages) {
+  for (let i = 0; i < messages.length; i++) {
     await ctx.sendChatAction("typing");
-    await sleep(getTypingDelay(bubbles[i]));
-    await ctx.reply(bubbles[i]);
-    if (i < bubbles.length - 1) await sleep(300);
+    await sleep(getTypingDelay(messages[i]));
+    await ctx.reply(messages[i]);
+    if (i < messages.length - 1) await sleep(300);
   }
 }
 
-bot.on("voice", async (ctx) => {
-  await ctx.reply("Voice support coming soon 🎤");
+async function sendBubbles(ctx, reply) {
+  const bubbles = reply.split("|").map((b) => b.trim()).filter(Boolean);
+  await sendSequence(ctx, bubbles);
+}
+
+async function handleUserMessage(ctx, userMessage) {
+  const chatId = ctx.chat.id;
+
+  await ensureUser(
+    chatId,
+    ctx.from.first_name,
+    ctx.from.username
+  );
+
+  await saveMessage(chatId, "user", userMessage);
+
+  let reply;
+
+  if (isNameQuestion(userMessage)) {
+    const name = await getUserName(chatId);
+    reply = formatNameReply(name);
+  } else {
+    const history = await getRecentMessages(chatId, MAX_HISTORY);
+    const previousHistory = history.slice(0, -1);
+
+    let memories = [];
+    try {
+      memories = await retrieveMemory(chatId, userMessage);
+    } catch (err) {
+      console.error("Mem0 retrieve error:", err.message);
+    }
+
+    reply = await getChatReply(userMessage, previousHistory, memories);
+
+    try {
+      await saveConversation(chatId, userMessage, reply);
+    } catch (err) {
+      console.error("Mem0 save error:", err.message);
+    }
+  }
+
+  await saveMessage(chatId, "assistant", reply);
+  await sendBubbles(ctx, reply);
+}
+
+async function sendFixedReply(ctx, messages) {
+  try {
+    await sendSequence(ctx, messages);
+  } catch (err) {
+    console.error("Error:", err.message);
+    await sendSequence(ctx, ERROR_REPLY);
+  }
+}
+
+bot.on(["voice", "audio"], async (ctx) => {
+  await sendFixedReply(ctx, VOICE_REPLY);
 });
 
-bot.on("text", async (ctx) => {
-  const chatId = ctx.chat.id;
-  const userMessage = ctx.message.text;
+bot.on("photo", async (ctx) => {
+  await sendFixedReply(ctx, PHOTO_REPLY);
+});
+
+bot.on("video", async (ctx) => {
+  await sendFixedReply(ctx, VIDEO_REPLY);
+});
+
+bot.on("animation", async (ctx) => {
+  await sendFixedReply(ctx, VIDEO_REPLY);
+});
+
+bot.on("document", async (ctx) => {
+  await sendFixedReply(ctx, FILE_REPLY);
+});
+
+bot.on("sticker", async (ctx) => {
+  const emoji = ctx.message.sticker?.emoji || "sticker";
 
   try {
-    await ensureUser(
+    await handleUserMessage(ctx, emoji);
+  } catch (err) {
+    console.error("Error:", err.message);
+    await sendSequence(ctx, ERROR_REPLY);
+  }
+});
+
+bot.start(async (ctx) => {
+  const chatId = ctx.chat.id;
+
+  try {
+    const isNew = await ensureUser(
       chatId,
       ctx.from.first_name,
       ctx.from.username
     );
 
-    await saveMessage(chatId, "user", userMessage);
+    await saveMessage(chatId, "user", "/start");
 
-    const history = await getRecentMessages(chatId, MAX_HISTORY);
-    const previousHistory = history.slice(0, -1);
-    const reply = await getChatReply(userMessage, previousHistory);
+    const name = await getUserName(chatId);
+
+    let reply;
+    if (isNew) {
+      reply = buildWelcomeReply(name);
+    } else if (name) {
+      reply = `hey again, ${name} 👋`;
+    } else {
+      reply = "hey again 👋";
+    }
 
     await saveMessage(chatId, "assistant", reply);
-
     await sendBubbles(ctx, reply);
   } catch (err) {
     console.error("Error:", err.message);
-    await ctx.reply("oops brain froze 😅 try again in a sec?");
+    await sendSequence(ctx, ERROR_REPLY);
+  }
+});
+
+bot.on("text", async (ctx) => {
+  try {
+    await handleUserMessage(ctx, ctx.message.text);
+  } catch (err) {
+    console.error("Error:", err.message);
+    await sendSequence(ctx, ERROR_REPLY);
   }
 });
 
@@ -87,6 +258,10 @@ const server = app.listen(PORT, async () => {
 });
 
 server.on("error", (err) => {
-  console.error(err.code === "EADDRINUSE" ? `Port ${PORT} is already in use` : err.message);
+  if (err.code === "EADDRINUSE") {
+    console.error(`Port ${PORT} is already in use`);
+  } else {
+    console.error(err.message);
+  }
   process.exit(1);
 });
