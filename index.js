@@ -141,9 +141,12 @@ async function handleUserMessage(ctx, userMessage) {
   } else {
     const reminder = await parseReminder(userMessage);
 
-    if (reminder) {
+    if (reminder?.title && reminder?.remind_at) {
       await saveReminder(chatId, reminder.title, reminder.remind_at);
+      console.log("Reminder saved:", reminder.title, "at", reminder.remind_at);
       reply = `got it — i'll remind you to ${reminder.title}`;
+    } else if (reminder?.invalid) {
+      reply = "that time's already passed — when should i remind you?";
     } else {
       const history = await getRecentMessages(chatId, MAX_HISTORY);
       const previousHistory = history.slice(0, -1);

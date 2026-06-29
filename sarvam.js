@@ -118,45 +118,77 @@ async function callSarvam(messages, maxTokens = 150, temperature = 0.7) {
   return message?.content || message?.reasoning_content || "";
 }
 
+function getIstNow() {
+  const date = new Date().toLocaleDateString("en-CA", {
+    timeZone: "Asia/Kolkata",
+  });
+  const time = new Date().toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+
+  return { date, time };
+}
+
+function istToUtc(dateStr, timeStr) {
+  return new Date(`${dateStr}T${timeStr}:00+05:30`);
+}
+
 export async function parseReminder(userMessage) {
-  const now = new Date().toISOString();
+  const nowUtc = new Date().toISOString();
+  const istNow = getIstNow();
 
   const raw = await callSarvam(
     [
       {
         role: "system",
-        content: `You decide if the user wants to create a reminder. Current date and time: ${now}.
+        content: `You decide if the user wants to create a reminder.
 
-Examples of reminders:
-- "remind me to call mom tomorrow at 7 pm"
-- "don't let me forget to call mom"
-- "wake me up tomorrow at 6"
-- "i need to submit my assignment tomorrow evening"
-- "ping me in an hour"
+User timezone: India (IST).
+Today's date in IST: ${istNow.date}
+Current time in IST (24h): ${istNow.time}
+Current UTC time: ${nowUtc}
+
+Examples:
+- "remind me at 10:58 to attend meeting" at 22:57 IST → {"title":"attend meeting","date":"${istNow.date}","time":"22:58"}
+- "remind me to call mom tomorrow at 7 pm" → use tomorrow's date, time "19:00"
+- "ping me in an hour" → add 1 hour to current IST time
 
 If they want a reminder, reply with ONLY JSON like:
-{"title":"call mom","remind_at":"2026-06-30T19:00:00.000Z"}
+{"title":"attend meeting","date":"2026-06-29","time":"22:58"}
 
 Rules:
-- title = short task (e.g. "call mom", "submit assignment")
-- remind_at = ISO 8601 datetime
-- For vague times like "tomorrow evening" or "in an hour", pick a reasonable time
+- title = short task
+- date = YYYY-MM-DD in IST
+- time = HH:MM in 24-hour IST (10:58 pm = 22:58, not 10:58)
+- If the time is only a few minutes ahead of now, use TODAY's date (${istNow.date}), not tomorrow
+- If user says "10:58" in the evening, they mean 22:58
 
 If this is normal chat and NOT a reminder request, reply with ONLY:
 {"reminder":false}`,
       },
       { role: "user", content: userMessage },
     ],
-    100,
+    120,
     0.3
   );
 
   const parsed = parseJsonFromReply(raw);
   if (!parsed || parsed.reminder === false) return null;
-  if (!parsed.title || !parsed.remind_at) return null;
+  if (!parsed.title || !parsed.date || !parsed.time) return null;
+
+  const date = String(parsed.date).trim();
+  const time = String(parsed.time).trim().slice(0, 5);
+  const remindAt = istToUtc(date, time);
+
+  if (Number.isNaN(remindAt.getTime()) || remindAt <= new Date()) {
+    return { invalid: true };
+  }
 
   return {
     title: String(parsed.title).trim(),
-    remind_at: String(parsed.remind_at).trim(),
+    remind_at: remindAt.toISOString(),
   };
 }

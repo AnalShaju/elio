@@ -110,10 +110,16 @@ export async function saveReminder(chatId, title, remindAt) {
 }
 
 export async function markReminderCompleted(reminderId) {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("reminders")
     .update({ completed: true })
-    .eq("id", reminderId);
+    .eq("id", reminderId)
+    .eq("completed", false)
+    .select("id")
+    .maybeSingle();
 
   if (error) throw error;
+  if (!data) {
+    throw new Error("Reminder already completed or not found");
+  }
 }
