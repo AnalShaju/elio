@@ -95,3 +95,25 @@ export async function getRecentMessages(chatId, limit = 20) {
 
   return (data || []).reverse();
 }
+
+export async function saveReminder(chatId, title, remindAt) {
+  const id = String(chatId);
+
+  const { error } = await supabase.from("reminders").insert({
+    chat_id: id,
+    title,
+    remind_at: remindAt,
+    completed: false,
+  });
+
+  if (error) throw error;
+}
+
+export async function markReminderCompleted(reminderId) {
+  const { error } = await supabase
+    .from("reminders")
+    .update({ completed: true })
+    .eq("id", reminderId);
+
+  if (error) throw error;
+}

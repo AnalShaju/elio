@@ -1,14 +1,17 @@
 import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
-import { getChatReply } from "./sarvam.js";
-import { retrieveMemory, saveConversation } from "./memory.js";
+import { getChatReply, parseReminder } from "./sarvam.js";
+// Mem0 disabled while testing — uncomment before production.
+// import { retrieveMemory, saveConversation } from "./memory.js";
 import {
   ensureUser,
   getRecentMessages,
   getUserName,
   saveMessage,
+  saveReminder,
 } from "./supabase.js";
+import "./scheduler.js";
 
 dotenv.config();
 
@@ -20,7 +23,7 @@ const MAX_HISTORY = 20;
 
 if (!BOT_TOKEN || !WEBHOOK_URL || !process.env.SARVAM_API_KEY) {
   console.error(
-    "Missing TELEGRAM_BOT_TOKEN, WEBHOOK_URL, or SARVAM_API_KEY in .env"
+    "Missing TELEGRAM_BOT_TOKEN, WEBHOOK_URL, or SARVAM_API_KEY in .env",
   );
   process.exit(1);
 }
@@ -54,9 +57,7 @@ function formatNameReply(name) {
     return "I don't know your name yet.";
   }
 
-  return Math.random() < 0.5
-    ? `your name is ${name} 😊`
-    : `you're ${name}.`;
+  return Math.random() < 0.5 ? `your name is ${name} 😊` : `you're ${name}.`;
 }
 
 const VOICE_NOTE_BUBBLE =
@@ -118,18 +119,17 @@ async function sendSequence(ctx, messages) {
 }
 
 async function sendBubbles(ctx, reply) {
-  const bubbles = reply.split("|").map((b) => b.trim()).filter(Boolean);
+  const bubbles = reply
+    .split("|")
+    .map((b) => b.trim())
+    .filter(Boolean);
   await sendSequence(ctx, bubbles);
 }
 
 async function handleUserMessage(ctx, userMessage) {
   const chatId = ctx.chat.id;
 
-  await ensureUser(
-    chatId,
-    ctx.from.first_name,
-    ctx.from.username
-  );
+  await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
 
   await saveMessage(chatId, "user", userMessage);
 
@@ -139,22 +139,31 @@ async function handleUserMessage(ctx, userMessage) {
     const name = await getUserName(chatId);
     reply = formatNameReply(name);
   } else {
-    const history = await getRecentMessages(chatId, MAX_HISTORY);
-    const previousHistory = history.slice(0, -1);
+    const reminder = await parseReminder(userMessage);
 
-    let memories = [];
-    try {
-      memories = await retrieveMemory(chatId, userMessage);
-    } catch (err) {
-      console.error("Mem0 retrieve error:", err.message);
-    }
+    if (reminder) {
+      await saveReminder(chatId, reminder.title, reminder.remind_at);
+      reply = `got it — i'll remind you to ${reminder.title}`;
+    } else {
+      const history = await getRecentMessages(chatId, MAX_HISTORY);
+      const previousHistory = history.slice(0, -1);
 
-    reply = await getChatReply(userMessage, previousHistory, memories);
+      let memories = [];
+      // Mem0 disabled while testing — uncomment before production.
+      // try {
+      //   memories = await retrieveMemory(chatId, userMessage);
+      // } catch (err) {
+      //   console.error("Mem0 retrieve error:", err.message);
+      // }
 
-    try {
-      await saveConversation(chatId, userMessage, reply);
-    } catch (err) {
-      console.error("Mem0 save error:", err.message);
+      reply = await getChatReply(userMessage, previousHistory, memories);
+
+      // Mem0 disabled while testing — uncomment before production.
+      // try {
+      //   await saveConversation(chatId, userMessage, reply);
+      // } catch (err) {
+      //   console.error("Mem0 save error:", err.message);
+      // }
     }
   }
 
@@ -209,7 +218,7 @@ bot.start(async (ctx) => {
     const isNew = await ensureUser(
       chatId,
       ctx.from.first_name,
-      ctx.from.username
+      ctx.from.username,
     );
 
     await saveMessage(chatId, "user", "/start");

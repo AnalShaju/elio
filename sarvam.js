@@ -55,6 +55,34 @@ export async function getChatReply(userMessage, history = [], memories = []) {
     { role: "user", content: userMessage },
   ];
 
+  const raw = await callSarvam(messages);
+  const reply = cleanReply(raw);
+
+  if (!reply) {
+    throw new Error("Sarvam returned an empty reply");
+  }
+
+  return reply;
+}
+
+function parseJsonFromReply(raw) {
+  const match = raw.trim().match(/\{[\s\S]*\}/);
+  if (!match) return null;
+
+  try {
+    return JSON.parse(match[0]);
+  } catch {
+    return null;
+  }
+}
+
+async function callSarvam(messages, maxTokens = 150, temperature = 0.7) {
+  const apiKey = process.env.SARVAM_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("SARVAM_API_KEY is missing in .env");
+  }
+
   let response;
 
   try {
@@ -67,8 +95,8 @@ export async function getChatReply(userMessage, history = [], memories = []) {
       body: JSON.stringify({
         model: MODEL,
         messages,
-        temperature: 0.7,
-        max_tokens: 150,
+        temperature,
+        max_tokens: maxTokens,
         reasoning_effort: null,
       }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -87,12 +115,48 @@ export async function getChatReply(userMessage, history = [], memories = []) {
 
   const data = await response.json();
   const message = data.choices?.[0]?.message;
-  const raw = message?.content || message?.reasoning_content || "";
-  const reply = cleanReply(raw);
+  return message?.content || message?.reasoning_content || "";
+}
 
-  if (!reply) {
-    throw new Error("Sarvam returned an empty reply");
-  }
+export async function parseReminder(userMessage) {
+  const now = new Date().toISOString();
 
-  return reply;
+  const raw = await callSarvam(
+    [
+      {
+        role: "system",
+        content: `You decide if the user wants to create a reminder. Current date and time: ${now}.
+
+Examples of reminders:
+- "remind me to call mom tomorrow at 7 pm"
+- "don't let me forget to call mom"
+- "wake me up tomorrow at 6"
+- "i need to submit my assignment tomorrow evening"
+- "ping me in an hour"
+
+If they want a reminder, reply with ONLY JSON like:
+{"title":"call mom","remind_at":"2026-06-30T19:00:00.000Z"}
+
+Rules:
+- title = short task (e.g. "call mom", "submit assignment")
+- remind_at = ISO 8601 datetime
+- For vague times like "tomorrow evening" or "in an hour", pick a reasonable time
+
+If this is normal chat and NOT a reminder request, reply with ONLY:
+{"reminder":false}`,
+      },
+      { role: "user", content: userMessage },
+    ],
+    100,
+    0.3
+  );
+
+  const parsed = parseJsonFromReply(raw);
+  if (!parsed || parsed.reminder === false) return null;
+  if (!parsed.title || !parsed.remind_at) return null;
+
+  return {
+    title: String(parsed.title).trim(),
+    remind_at: String(parsed.remind_at).trim(),
+  };
 }
