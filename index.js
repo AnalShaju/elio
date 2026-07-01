@@ -1,17 +1,28 @@
 import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
-import { getChatReply, parseReminder } from "./sarvam.js";
-// Mem0 disabled while testing — uncomment before production.
-// import { retrieveMemory, saveConversation } from "./memory.js";
+import { decideMessage } from "./llm.js";
+import { replyWithSearch } from "./search.js";
+import { executeTodoIntent } from "./todos.js";
+import { retrieveMemory, saveConversation } from "./memory.js";
+import { registerBotMenu, registerCommands } from "./commands.js";
+import {
+  askForTimezone,
+  continuePendingReminder,
+  continuePendingTimezone,
+  hasPendingReminder,
+  hasPendingTimezone,
+  startReminder,
+} from "./scheduler.js";
 import {
   ensureUser,
   getRecentMessages,
   getUserName,
+  getUserTimezone,
   saveMessage,
   saveReminder,
+  updateUserTimezone,
 } from "./supabase.js";
-import "./scheduler.js";
 
 dotenv.config();
 
@@ -21,9 +32,9 @@ const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
 const MAX_HISTORY = 20;
 
-if (!BOT_TOKEN || !WEBHOOK_URL || !process.env.SARVAM_API_KEY) {
+if (!BOT_TOKEN || !WEBHOOK_URL || !process.env.OPENROUTER_API_KEY) {
   console.error(
-    "Missing TELEGRAM_BOT_TOKEN, WEBHOOK_URL, or SARVAM_API_KEY in .env",
+    "Missing TELEGRAM_BOT_TOKEN, WEBHOOK_URL, or OPENROUTER_API_KEY in .env",
   );
   process.exit(1);
 }
@@ -138,35 +149,90 @@ async function handleUserMessage(ctx, userMessage) {
   if (isNameQuestion(userMessage)) {
     const name = await getUserName(chatId);
     reply = formatNameReply(name);
+  } else if (hasPendingTimezone(chatId)) {
+    const result = continuePendingTimezone(chatId, userMessage);
+
+    if (result?.timezone) {
+      await updateUserTimezone(chatId, result.timezone);
+      console.log("Timezone saved:", result.timezone);
+    }
+
+    if (result?.remind_at) {
+      await saveReminder(chatId, result.title, result.remind_at);
+      console.log("Reminder saved:", result.title, "at", result.remind_at);
+    }
+
+    reply = result?.reply || "what city or country are you in?";
+  } else if (hasPendingReminder(chatId)) {
+    const timezone = await getUserTimezone(chatId);
+    const result = continuePendingReminder(chatId, userMessage, timezone);
+
+    if (result?.remind_at) {
+      await saveReminder(chatId, result.title, result.remind_at);
+      console.log("Reminder saved:", result.title, "at", result.remind_at);
+    }
+
+    reply = result?.reply || "when should i remind you?";
   } else {
-    const reminder = await parseReminder(userMessage);
+    const history = await getRecentMessages(chatId, MAX_HISTORY);
+    const previousHistory = history.slice(0, -1);
 
-    if (reminder?.title && reminder?.remind_at) {
-      await saveReminder(chatId, reminder.title, reminder.remind_at);
-      console.log("Reminder saved:", reminder.title, "at", reminder.remind_at);
-      reply = `got it — i'll remind you to ${reminder.title}`;
-    } else if (reminder?.invalid) {
-      reply = "that time's already passed — when should i remind you?";
+    let memories = [];
+    try {
+      memories = await retrieveMemory(chatId, userMessage);
+    } catch (err) {
+      console.error("Mem0 retrieve error:", err.message);
+    }
+
+    const decision = await decideMessage(userMessage, previousHistory, memories);
+
+    if (decision.type === "ask") {
+      reply = decision.reply;
+    } else if (decision.type === "reminder") {
+      if (decision.invalid) {
+        reply = "i couldn't figure out that reminder — can you say it again?";
+      } else {
+        const timezone = await getUserTimezone(chatId);
+
+        if (!timezone) {
+          reply = askForTimezone(
+            chatId,
+            decision.title,
+            decision.time_phrase,
+          );
+        } else {
+          const result = startReminder(
+            chatId,
+            decision.title,
+            decision.time_phrase,
+            timezone,
+          );
+
+          if (result.remind_at) {
+            await saveReminder(chatId, result.title, result.remind_at);
+            console.log("Reminder saved:", result.title, "at", result.remind_at);
+          }
+
+          reply = result.reply;
+        }
+      }
+    } else if (decision.type === "todo") {
+      reply = await executeTodoIntent(chatId, decision.intent);
+    } else if (decision.type === "search") {
+      reply = await replyWithSearch(
+        userMessage,
+        previousHistory,
+        memories,
+        decision.query,
+      );
     } else {
-      const history = await getRecentMessages(chatId, MAX_HISTORY);
-      const previousHistory = history.slice(0, -1);
+      reply = decision.reply;
+    }
 
-      let memories = [];
-      // Mem0 disabled while testing — uncomment before production.
-      // try {
-      //   memories = await retrieveMemory(chatId, userMessage);
-      // } catch (err) {
-      //   console.error("Mem0 retrieve error:", err.message);
-      // }
-
-      reply = await getChatReply(userMessage, previousHistory, memories);
-
-      // Mem0 disabled while testing — uncomment before production.
-      // try {
-      //   await saveConversation(chatId, userMessage, reply);
-      // } catch (err) {
-      //   console.error("Mem0 save error:", err.message);
-      // }
+    try {
+      await saveConversation(chatId, userMessage, reply);
+    } catch (err) {
+      console.error("Mem0 save error:", err.message);
     }
   }
 
@@ -182,6 +248,16 @@ async function sendFixedReply(ctx, messages) {
     await sendSequence(ctx, ERROR_REPLY);
   }
 }
+
+async function sendCommandReply(ctx, reply, userCommand) {
+  const chatId = ctx.chat.id;
+  await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
+  await saveMessage(chatId, "user", userCommand);
+  await saveMessage(chatId, "assistant", reply);
+  await sendBubbles(ctx, reply);
+}
+
+registerCommands(bot, sendCommandReply);
 
 bot.on(["voice", "audio"], async (ctx) => {
   await sendFixedReply(ctx, VOICE_REPLY);
@@ -265,6 +341,7 @@ app.use(bot.webhookCallback(WEBHOOK_PATH));
 const server = app.listen(PORT, async () => {
   const webhookUrl = `${WEBHOOK_URL}${WEBHOOK_PATH}`;
   await bot.telegram.setWebhook(webhookUrl);
+  await registerBotMenu(bot);
   console.log(`Elio running on port ${PORT}`);
   console.log(`Webhook: ${webhookUrl}`);
 });

@@ -54,6 +54,32 @@ export async function ensureUser(chatId, name, username) {
   return false;
 }
 
+export async function getUserTimezone(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("users")
+    .select("timezone")
+    .eq("chat_id", id)
+    .maybeSingle();
+
+  if (error) throw error;
+
+  const tz = data?.timezone?.trim();
+  return tz || null;
+}
+
+export async function updateUserTimezone(chatId, timezone) {
+  const id = String(chatId);
+
+  const { error } = await supabase
+    .from("users")
+    .update({ timezone })
+    .eq("chat_id", id);
+
+  if (error) throw error;
+}
+
 export async function getUserName(chatId) {
   const id = String(chatId);
 
@@ -105,6 +131,74 @@ export async function saveReminder(chatId, title, remindAt) {
     remind_at: remindAt,
     completed: false,
   });
+
+  if (error) throw error;
+}
+
+export async function saveTodo(chatId, title, dueAt = null) {
+  const id = String(chatId);
+
+  const row = {
+    chat_id: id,
+    title,
+    completed: false,
+  };
+
+  if (dueAt) {
+    row.due_at = dueAt;
+  }
+
+  const { error } = await supabase.from("todos").insert(row);
+
+  if (error) throw error;
+}
+
+export async function getTodos(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("todos")
+    .select("id, title, due_at, completed, completed_at")
+    .eq("chat_id", id)
+    .order("created_at", { ascending: true });
+
+  if (error) throw error;
+
+  return data || [];
+}
+
+export async function completeTodo(chatId, todoId) {
+  const id = String(chatId);
+
+  const { error } = await supabase
+    .from("todos")
+    .update({ completed: true, completed_at: new Date().toISOString() })
+    .eq("id", todoId)
+    .eq("chat_id", id);
+
+  if (error) throw error;
+}
+
+export async function deleteTodo(chatId, todoId) {
+  const id = String(chatId);
+
+  const { error } = await supabase
+    .from("todos")
+    .delete()
+    .eq("id", todoId)
+    .eq("chat_id", id);
+
+  if (error) throw error;
+}
+
+export async function updateTodoTitle(chatId, todoId, title) {
+  const id = String(chatId);
+
+  const { error } = await supabase
+    .from("todos")
+    .update({ title })
+    .eq("id", todoId)
+    .eq("chat_id", id);
 
   if (error) throw error;
 }
