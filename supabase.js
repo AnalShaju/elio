@@ -54,6 +54,17 @@ export async function ensureUser(chatId, name, username) {
   return false;
 }
 
+function isRealTimezone(tz) {
+  if (!tz) return false;
+  if (tz === "UTC" || tz === "Etc/UTC") return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function getUserTimezone(chatId) {
   const id = String(chatId);
 
@@ -66,7 +77,7 @@ export async function getUserTimezone(chatId) {
   if (error) throw error;
 
   const tz = data?.timezone?.trim();
-  return tz || null;
+  return isRealTimezone(tz) ? tz : null;
 }
 
 export async function updateUserTimezone(chatId, timezone) {
@@ -122,12 +133,145 @@ export async function getRecentMessages(chatId, limit = 20) {
   return (data || []).reverse();
 }
 
+// Pending reminders at the same scheduled time (within 1 minute).
+const SAME_TIME_TOLERANCE_MS = 60_000;
+
+export async function getLastPendingReminder(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("reminders")
+    .select("id, title, remind_at")
+    .eq("chat_id", id)
+    .eq("completed", false)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+export async function getPendingReminders(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("reminders")
+    .select("id, title, remind_at")
+    .eq("chat_id", id)
+    .eq("completed", false)
+    .order("remind_at", { ascending: true });
+
+  if (error) throw error;
+  return data || [];
+}
+
+async function findPendingAtSameTime(chatId, remindAt) {
+  const id = String(chatId);
+  const target = new Date(remindAt).getTime();
+
+  const { data, error } = await supabase
+    .from("reminders")
+    .select("id, title, remind_at")
+    .eq("chat_id", id)
+    .eq("completed", false);
+
+  if (error) throw error;
+
+  return (data || []).filter((row) => {
+    const diff = Math.abs(new Date(row.remind_at).getTime() - target);
+    return diff <= SAME_TIME_TOLERANCE_MS;
+  });
+}
+
+async function cancelPendingAtSameTime(chatId, remindAt) {
+  const toCancel = await findPendingAtSameTime(chatId, remindAt);
+  if (toCancel.length === 0) return;
+
+  const { error: cancelError } = await supabase
+    .from("reminders")
+    .update({ completed: true })
+    .in(
+      "id",
+      toCancel.map((row) => row.id),
+    );
+
+  if (cancelError) throw cancelError;
+}
+
+export async function updateLastPendingReminder(chatId, newTitle, remindAt = null) {
+  const id = String(chatId);
+  let target = await getLastPendingReminder(chatId);
+
+  if (!target) return null;
+
+  if (remindAt) {
+    const atSameTime = await findPendingAtSameTime(id, remindAt);
+    if (atSameTime.length === 1) {
+      target = atSameTime[0];
+    }
+  }
+
+  const trimmed = String(newTitle).trim();
+  if (!trimmed || trimmed === target.title) return null;
+
+  const previousTitle = target.title;
+
+  const { data, error } = await supabase
+    .from("reminders")
+    .update({ title: trimmed })
+    .eq("id", target.id)
+    .eq("completed", false)
+    .select("id, title, remind_at")
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) return null;
+
+  return {
+    id: data.id,
+    previousTitle,
+    title: data.title,
+    remind_at: data.remind_at,
+  };
+}
+
 export async function saveReminder(chatId, title, remindAt) {
   const id = String(chatId);
+  const trimmed = String(title).trim();
+
+  const pendingAtSameTime = await findPendingAtSameTime(id, remindAt);
+
+  // One pending row at this time — update title in place (e.g. mom → dad).
+  if (pendingAtSameTime.length === 1) {
+    const { error } = await supabase
+      .from("reminders")
+      .update({ title: trimmed })
+      .eq("id", pendingAtSameTime[0].id)
+      .eq("completed", false);
+
+    if (error) throw error;
+    return;
+  }
+
+  // Multiple pending at same time — cancel duplicates, then insert fresh.
+  if (pendingAtSameTime.length > 1) {
+    await cancelPendingAtSameTime(id, remindAt);
+  }
+
+  // Cancel older pending reminders for the same task title at a different time.
+  const { error: cancelError } = await supabase
+    .from("reminders")
+    .update({ completed: true })
+    .eq("chat_id", id)
+    .eq("title", trimmed)
+    .eq("completed", false);
+
+  if (cancelError) throw cancelError;
 
   const { error } = await supabase.from("reminders").insert({
     chat_id: id,
-    title,
+    title: trimmed,
     remind_at: remindAt,
     completed: false,
   });
@@ -135,85 +279,25 @@ export async function saveReminder(chatId, title, remindAt) {
   if (error) throw error;
 }
 
-export async function saveTodo(chatId, title, dueAt = null) {
-  const id = String(chatId);
-
-  const row = {
-    chat_id: id,
-    title,
-    completed: false,
-  };
-
-  if (dueAt) {
-    row.due_at = dueAt;
-  }
-
-  const { error } = await supabase.from("todos").insert(row);
-
-  if (error) throw error;
-}
-
-export async function getTodos(chatId) {
-  const id = String(chatId);
-
-  const { data, error } = await supabase
-    .from("todos")
-    .select("id, title, due_at, completed, completed_at")
-    .eq("chat_id", id)
-    .order("created_at", { ascending: true });
-
-  if (error) throw error;
-
-  return data || [];
-}
-
-export async function completeTodo(chatId, todoId) {
-  const id = String(chatId);
-
-  const { error } = await supabase
-    .from("todos")
-    .update({ completed: true, completed_at: new Date().toISOString() })
-    .eq("id", todoId)
-    .eq("chat_id", id);
-
-  if (error) throw error;
-}
-
-export async function deleteTodo(chatId, todoId) {
-  const id = String(chatId);
-
-  const { error } = await supabase
-    .from("todos")
-    .delete()
-    .eq("id", todoId)
-    .eq("chat_id", id);
-
-  if (error) throw error;
-}
-
-export async function updateTodoTitle(chatId, todoId, title) {
-  const id = String(chatId);
-
-  const { error } = await supabase
-    .from("todos")
-    .update({ title })
-    .eq("id", todoId)
-    .eq("chat_id", id);
-
-  if (error) throw error;
-}
-
-export async function markReminderCompleted(reminderId) {
+export async function claimReminder(reminderId) {
   const { data, error } = await supabase
     .from("reminders")
     .update({ completed: true })
     .eq("id", reminderId)
     .eq("completed", false)
-    .select("id")
+    .select("id, chat_id, title")
     .maybeSingle();
 
   if (error) throw error;
-  if (!data) {
-    throw new Error("Reminder already completed or not found");
-  }
+  return data;
+}
+
+export async function releaseReminder(reminderId) {
+  const { error } = await supabase
+    .from("reminders")
+    .update({ completed: false })
+    .eq("id", reminderId)
+    .eq("completed", true);
+
+  if (error) throw error;
 }

@@ -1,26 +1,41 @@
 import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
-import { decideMessage } from "./llm.js";
+import { composeReply, decideMessage, getChatReply, isUsableReply, splitIntoBubbles } from "./llm.js";
 import { replyWithSearch } from "./search.js";
-import { executeTodoIntent } from "./todos.js";
-import { retrieveMemory, saveConversation } from "./memory.js";
+// Mem0 disabled while testing — uncomment before launch.
+// import {
+//   isMemoryEnabled,
+//   retrieveMemory,
+//   saveConversation,
+// } from "./memory.js";
 import { registerBotMenu, registerCommands } from "./commands.js";
 import {
   askForTimezone,
+  assistantAskedForTimezone,
   continuePendingReminder,
   continuePendingTimezone,
+  findReminderInHistory,
   hasPendingReminder,
   hasPendingTimezone,
+  looksLikePlaceAnswer,
+  parseReminderRequest,
+  replyAsksForTimezone,
+  resumePendingTimezone,
   startReminder,
+  startReminderScheduler,
+  formatReminderTime,
 } from "./scheduler.js";
 import {
   ensureUser,
+  getLastPendingReminder,
+  getPendingReminders,
   getRecentMessages,
   getUserName,
   getUserTimezone,
   saveMessage,
   saveReminder,
+  updateLastPendingReminder,
   updateUserTimezone,
 } from "./supabase.js";
 
@@ -63,78 +78,190 @@ function isNameQuestion(text) {
   );
 }
 
-function formatNameReply(name) {
-  if (!name) {
-    return "I don't know your name yet.";
+const CORRECTION_HINT =
+  /\b(not|actually|instead|change|meant|wrong|wait|correction)\b/i;
+
+function inferCorrectedTitle(userMessage, previousTitle) {
+  const msg = userMessage.trim().toLowerCase();
+  if (!CORRECTION_HINT.test(msg)) return null;
+
+  const prev = previousTitle.trim().toLowerCase();
+  const stop = new Set([
+    "not",
+    "actually",
+    "instead",
+    "change",
+    "meant",
+    "wrong",
+    "wait",
+    "correction",
+    "the",
+    "a",
+    "to",
+    "at",
+    "no",
+    "sorry",
+    "its",
+    "it's",
+    "is",
+  ]);
+
+  const userTokens = msg
+    .replace(/[^\w\s']/g, " ")
+    .split(/\s+/)
+    .filter((t) => t && !stop.has(t));
+
+  const prevTokens = prev.split(/\s+/);
+  const newTokens = userTokens.filter((t) => !prevTokens.includes(t));
+
+  if (newTokens.length === 0) return null;
+
+  for (let i = prevTokens.length - 1; i >= 0; i--) {
+    const candidate = [...prevTokens.slice(0, i), ...newTokens].join(" ");
+    if (candidate !== prev) return candidate;
   }
 
-  return Math.random() < 0.5 ? `your name is ${name} 😊` : `you're ${name}.`;
+  return newTokens.join(" ");
 }
 
-const VOICE_NOTE_BUBBLE =
-  "oh and one thing! 🎧\ni work with text for now —\nvoice notes coming soon!";
+function coerceReminderDecision(decision, userMessage) {
+  if (decision.type === "reminder") return decision;
+  if (decision.type !== "chat" && decision.type !== "ask") return decision;
 
-const VOICE_REPLY = [
-  "oops didn't catch that 😅",
-  "i can't hear voice notes just yet",
-  "type it out and i'm all ears! 🎧",
-];
+  const parsed = parseReminderRequest(userMessage);
+  if (!parsed) return decision;
 
-const PHOTO_REPLY = [
-  "a photo! 📸",
-  "can't see images just yet",
-  "describe it to me though! 😊",
-];
+  console.log("Reminder recovered from user text:", parsed.title, parsed.timePhrase);
+  return {
+    type: "reminder",
+    title: parsed.title,
+    time_phrase: parsed.timePhrase,
+  };
+}
 
-const VIDEO_REPLY = [
-  "oh a video! 🎬",
-  "can't watch those yet sadly",
-  "tell me about it! 😄",
-];
+async function tryApplyReminderCorrection(chatId, userMessage) {
+  const last = await getLastPendingReminder(chatId);
+  if (!last) return null;
 
-const FILE_REPLY = [
-  "got a file!",
-  "can't open those yet 😅",
-  "just paste the text and i'll help! 📝",
-];
+  if (new Date(last.remind_at).getTime() <= Date.now()) return null;
 
-const ERROR_REPLY = [
-  "ugh my bad 😅",
-  "something glitched on my end",
-  "try again? i promise i'll behave 😄",
-];
+  const newTitle = inferCorrectedTitle(userMessage, last.title);
+  if (!newTitle || newTitle === last.title) return null;
 
-function buildWelcomeReply(name) {
-  const parts = [
-    "hey, i'm elio 👋",
-    "your personal ai assistant, right here in telegram",
-  ];
+  return updateLastPendingReminder(chatId, newTitle);
+}
 
-  if (name) {
-    parts.push(`hey ${name}, good to meet you`);
-  } else {
-    parts.push("what should i call you?");
+function isReminderStatusQuestion(text) {
+  const q = text.trim().toLowerCase();
+  return (
+    /\b(where|when|what time)\b.*\b(remind|reminder)\b/.test(q) ||
+    /\b(remind|reminder)\b.*\b(when|time|where)\b/.test(q)
+  );
+}
+
+async function buildReminderStatusReply(
+  chatId,
+  userMessage,
+  previousHistory,
+  memories,
+) {
+  const pending = await getPendingReminders(chatId);
+  const timezone = (await getUserTimezone(chatId)) || "UTC";
+
+  if (pending.length === 0) {
+    return composeReply(
+      { type: "reminder_status_empty" },
+      userMessage,
+      previousHistory,
+      memories,
+    );
   }
 
-  parts.push(VOICE_NOTE_BUBBLE);
-  return parts.join(" | ");
+  const items = pending.map((row) => ({
+    title: row.title,
+    when: formatReminderTime(row.remind_at, timezone),
+  }));
+
+  return composeReply(
+    { type: "reminder_status", items },
+    userMessage,
+    previousHistory,
+    memories,
+  );
+}
+
+async function sendTelegram(ctx, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    await sleep(800);
+    return await fn();
+  }
 }
 
 async function sendSequence(ctx, messages) {
   for (let i = 0; i < messages.length; i++) {
-    await ctx.sendChatAction("typing");
+    try {
+      await ctx.sendChatAction("typing");
+    } catch {
+      // typing indicator is optional — don't fail the reply
+    }
     await sleep(getTypingDelay(messages[i]));
-    await ctx.reply(messages[i]);
+    await sendTelegram(ctx, () => ctx.reply(messages[i]));
     if (i < messages.length - 1) await sleep(300);
   }
 }
 
 async function sendBubbles(ctx, reply) {
-  const bubbles = reply
-    .split("|")
-    .map((b) => b.trim())
-    .filter(Boolean);
+  const bubbles = splitIntoBubbles(reply);
+  if (bubbles.length === 0) return;
   await sendSequence(ctx, bubbles);
+}
+
+function getMemories() {
+  // Mem0 disabled while testing — uncomment before launch.
+  return [];
+}
+
+async function sendEventReply(ctx, event, userMessage = "") {
+  const chatId = ctx.chat.id;
+  await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
+
+  if (userMessage) {
+    await saveMessage(chatId, "user", userMessage);
+  }
+
+  const history = await getRecentMessages(chatId, MAX_HISTORY);
+  const reply = await composeReply(
+    event,
+    userMessage,
+    history.slice(0, -1),
+    getMemories(),
+  );
+
+  await saveMessage(chatId, "assistant", reply);
+  await sendBubbles(ctx, reply);
+}
+
+async function sendErrorReply(ctx, userMessage = "") {
+  try {
+    const chatId = ctx.chat.id;
+    const history = await getRecentMessages(chatId, MAX_HISTORY);
+    const reply = await composeReply(
+      { type: "error_generic" },
+      userMessage,
+      history.slice(0, -1),
+      getMemories(),
+    );
+    await sendBubbles(ctx, reply);
+  } catch (sendErr) {
+    console.error("Failed to send error reply:", sendErr.message);
+    try {
+      await ctx.reply("ugh something broke on my end — try again?");
+    } catch {
+      // give up
+    }
+  }
 }
 
 async function handleUserMessage(ctx, userMessage) {
@@ -144,12 +271,33 @@ async function handleUserMessage(ctx, userMessage) {
 
   await saveMessage(chatId, "user", userMessage);
 
+  const history = await getRecentMessages(chatId, MAX_HISTORY);
+  const previousHistory = history.slice(0, -1);
+  const memories = getMemories();
+
   let reply;
 
   if (isNameQuestion(userMessage)) {
     const name = await getUserName(chatId);
-    reply = formatNameReply(name);
-  } else if (hasPendingTimezone(chatId)) {
+    reply = await composeReply(
+      name ? { type: "name_known", name } : { type: "name_unknown" },
+      userMessage,
+      previousHistory,
+      memories,
+    );
+  } else if (
+    hasPendingTimezone(chatId) ||
+    (!(await getUserTimezone(chatId)) &&
+      looksLikePlaceAnswer(userMessage) &&
+      assistantAskedForTimezone(previousHistory) &&
+      findReminderInHistory(previousHistory))
+  ) {
+    if (!hasPendingTimezone(chatId)) {
+      const recovered = findReminderInHistory(previousHistory);
+      console.log("Recovered pending reminder from history:", recovered.title);
+      resumePendingTimezone(chatId, recovered.title, recovered.timePhrase);
+    }
+
     const result = continuePendingTimezone(chatId, userMessage);
 
     if (result?.timezone) {
@@ -162,7 +310,12 @@ async function handleUserMessage(ctx, userMessage) {
       console.log("Reminder saved:", result.title, "at", result.remind_at);
     }
 
-    reply = result?.reply || "what city or country are you in?";
+    reply = await composeReply(
+      result?.event || { type: "pending_timezone_retry" },
+      userMessage,
+      previousHistory,
+      memories,
+    );
   } else if (hasPendingReminder(chatId)) {
     const timezone = await getUserTimezone(chatId);
     const result = continuePendingReminder(chatId, userMessage, timezone);
@@ -172,33 +325,58 @@ async function handleUserMessage(ctx, userMessage) {
       console.log("Reminder saved:", result.title, "at", result.remind_at);
     }
 
-    reply = result?.reply || "when should i remind you?";
+    reply = await composeReply(
+      result?.event || { type: "pending_reminder_retry" },
+      userMessage,
+      previousHistory,
+      memories,
+    );
+  } else if (isReminderStatusQuestion(userMessage)) {
+    reply = await buildReminderStatusReply(
+      chatId,
+      userMessage,
+      previousHistory,
+      memories,
+    );
   } else {
-    const history = await getRecentMessages(chatId, MAX_HISTORY);
-    const previousHistory = history.slice(0, -1);
+    // Mem0 disabled while testing — uncomment before launch.
+    // if (isMemoryEnabled()) {
+    //   try {
+    //     memories = await retrieveMemory(chatId, userMessage);
+    //   } catch (err) {
+    //     console.error("Mem0 retrieve error:", err.message);
+    //   }
+    // }
 
-    let memories = [];
-    try {
-      memories = await retrieveMemory(chatId, userMessage);
-    } catch (err) {
-      console.error("Mem0 retrieve error:", err.message);
-    }
-
-    const decision = await decideMessage(userMessage, previousHistory, memories);
+    let decision = coerceReminderDecision(
+      await decideMessage(userMessage, previousHistory, memories),
+      userMessage,
+    );
 
     if (decision.type === "ask") {
       reply = decision.reply;
     } else if (decision.type === "reminder") {
       if (decision.invalid) {
-        reply = "i couldn't figure out that reminder — can you say it again?";
+        reply = await composeReply(
+          { type: "reminder_parse_failed" },
+          userMessage,
+          previousHistory,
+          memories,
+        );
       } else {
         const timezone = await getUserTimezone(chatId);
 
         if (!timezone) {
-          reply = askForTimezone(
+          const event = askForTimezone(
             chatId,
             decision.title,
             decision.time_phrase,
+          );
+          reply = await composeReply(
+            event,
+            userMessage,
+            previousHistory,
+            memories,
           );
         } else {
           const result = startReminder(
@@ -213,11 +391,29 @@ async function handleUserMessage(ctx, userMessage) {
             console.log("Reminder saved:", result.title, "at", result.remind_at);
           }
 
-          reply = result.reply;
+          reply = await composeReply(
+            result.event,
+            userMessage,
+            previousHistory,
+            memories,
+          );
         }
       }
-    } else if (decision.type === "todo") {
-      reply = await executeTodoIntent(chatId, decision.intent);
+    } else if (decision.type === "reminder_update") {
+      const updated = await updateLastPendingReminder(chatId, decision.title);
+
+      if (updated) {
+        console.log(
+          "Reminder updated:",
+          updated.previousTitle,
+          "->",
+          updated.title,
+        );
+      } else {
+        console.log("Reminder update skipped — no pending reminder");
+      }
+
+      reply = decision.reply;
     } else if (decision.type === "search") {
       reply = await replyWithSearch(
         userMessage,
@@ -227,56 +423,86 @@ async function handleUserMessage(ctx, userMessage) {
       );
     } else {
       reply = decision.reply;
+
+      const timezone = await getUserTimezone(chatId);
+      if (!timezone && replyAsksForTimezone(reply)) {
+        const pending = parseReminderRequest(userMessage);
+        if (pending) {
+          askForTimezone(chatId, pending.title, pending.timePhrase);
+          console.log(
+            "Registered timezone flow from chat routing:",
+            pending.title,
+          );
+        }
+      }
+
+      const corrected = await tryApplyReminderCorrection(chatId, userMessage);
+      if (corrected) {
+        console.log(
+          "Reminder corrected:",
+          corrected.previousTitle,
+          "->",
+          corrected.title,
+        );
+      }
     }
 
+    // Mem0 disabled while testing — uncomment before launch.
+    // if (isMemoryEnabled()) {
+    //   try {
+    //     await saveConversation(chatId, userMessage, reply);
+    //   } catch (err) {
+    //     console.error("Mem0 save error:", err.message);
+    //   }
+    // }
+  }
+
+  if (!isUsableReply(reply)) {
     try {
-      await saveConversation(chatId, userMessage, reply);
+      reply = await getChatReply(userMessage, previousHistory, memories);
     } catch (err) {
-      console.error("Mem0 save error:", err.message);
+      console.error("Chat fallback failed:", err.message);
+      reply = "hey — something glitched on my end. try again?";
     }
   }
 
-  await saveMessage(chatId, "assistant", reply);
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
   await sendBubbles(ctx, reply);
 }
 
-async function sendFixedReply(ctx, messages) {
+async function sendMediaEventReply(ctx, event) {
   try {
-    await sendSequence(ctx, messages);
+    await sendEventReply(ctx, event);
   } catch (err) {
-    console.error("Error:", err.message);
-    await sendSequence(ctx, ERROR_REPLY);
+    console.error("Error:", err.message, err.cause?.message || "");
+    await sendErrorReply(ctx);
   }
 }
 
-async function sendCommandReply(ctx, reply, userCommand) {
-  const chatId = ctx.chat.id;
-  await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
-  await saveMessage(chatId, "user", userCommand);
-  await saveMessage(chatId, "assistant", reply);
-  await sendBubbles(ctx, reply);
-}
-
-registerCommands(bot, sendCommandReply);
+registerCommands(bot, sendEventReply, sendErrorReply);
 
 bot.on(["voice", "audio"], async (ctx) => {
-  await sendFixedReply(ctx, VOICE_REPLY);
+  await sendMediaEventReply(ctx, { type: "voice_unsupported" });
 });
 
 bot.on("photo", async (ctx) => {
-  await sendFixedReply(ctx, PHOTO_REPLY);
+  await sendMediaEventReply(ctx, { type: "photo_unsupported" });
 });
 
 bot.on("video", async (ctx) => {
-  await sendFixedReply(ctx, VIDEO_REPLY);
+  await sendMediaEventReply(ctx, { type: "video_unsupported" });
 });
 
 bot.on("animation", async (ctx) => {
-  await sendFixedReply(ctx, VIDEO_REPLY);
+  await sendMediaEventReply(ctx, { type: "video_unsupported" });
 });
 
 bot.on("document", async (ctx) => {
-  await sendFixedReply(ctx, FILE_REPLY);
+  await sendMediaEventReply(ctx, { type: "file_unsupported" });
 });
 
 bot.on("sticker", async (ctx) => {
@@ -285,8 +511,8 @@ bot.on("sticker", async (ctx) => {
   try {
     await handleUserMessage(ctx, emoji);
   } catch (err) {
-    console.error("Error:", err.message);
-    await sendSequence(ctx, ERROR_REPLY);
+    console.error("Error:", err.message, err.cause?.message || "");
+    await sendErrorReply(ctx, emoji);
   }
 });
 
@@ -299,25 +525,16 @@ bot.start(async (ctx) => {
       ctx.from.first_name,
       ctx.from.username,
     );
-
-    await saveMessage(chatId, "user", "/start");
-
     const name = await getUserName(chatId);
 
-    let reply;
-    if (isNew) {
-      reply = buildWelcomeReply(name);
-    } else if (name) {
-      reply = `hey again, ${name} 👋`;
-    } else {
-      reply = "hey again 👋";
-    }
-
-    await saveMessage(chatId, "assistant", reply);
-    await sendBubbles(ctx, reply);
+    await sendEventReply(
+      ctx,
+      isNew ? { type: "welcome_new", name } : { type: "welcome_return", name },
+      "/start",
+    );
   } catch (err) {
-    console.error("Error:", err.message);
-    await sendSequence(ctx, ERROR_REPLY);
+    console.error("Error:", err.message, err.cause?.message || "");
+    await sendErrorReply(ctx, "/start");
   }
 });
 
@@ -325,8 +542,8 @@ bot.on("text", async (ctx) => {
   try {
     await handleUserMessage(ctx, ctx.message.text);
   } catch (err) {
-    console.error("Error:", err.message);
-    await sendSequence(ctx, ERROR_REPLY);
+    console.error("Error:", err.message, err.cause?.message || "");
+    await sendErrorReply(ctx, ctx.message.text);
   }
 });
 
@@ -342,6 +559,7 @@ const server = app.listen(PORT, async () => {
   const webhookUrl = `${WEBHOOK_URL}${WEBHOOK_PATH}`;
   await bot.telegram.setWebhook(webhookUrl);
   await registerBotMenu(bot);
+  startReminderScheduler(bot);
   console.log(`Elio running on port ${PORT}`);
   console.log(`Webhook: ${webhookUrl}`);
 });

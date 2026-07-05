@@ -3,24 +3,32 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const API_KEY = process.env.MEM0_API_KEY;
+let client = null;
 
-if (!API_KEY) {
-  throw new Error("Missing MEM0_API_KEY in .env");
+function getClient() {
+  const apiKey = process.env.MEM0_API_KEY;
+  if (!apiKey) return null;
+  if (!client) {
+    client = new MemoryClient({ apiKey });
+  }
+  return client;
 }
 
-const client = new MemoryClient({ apiKey: API_KEY });
+export function isMemoryEnabled() {
+  return Boolean(process.env.MEM0_API_KEY);
+}
 
 // Send a full turn to Mem0. Mem0 decides what is worth remembering.
 export async function saveConversation(chatId, userMessage, assistantReply) {
-  const userId = String(chatId);
+  const mem = getClient();
+  if (!mem) return null;
 
-  const result = await client.add(
+  const result = await mem.add(
     [
       { role: "user", content: userMessage },
       { role: "assistant", content: assistantReply },
     ],
-    { userId }
+    { userId: String(chatId) },
   );
 
   return result;
@@ -28,10 +36,11 @@ export async function saveConversation(chatId, userMessage, assistantReply) {
 
 // Find memories that match a question (e.g. "What's my favourite food?").
 export async function retrieveMemory(chatId, query) {
-  const userId = String(chatId);
+  const mem = getClient();
+  if (!mem) return [];
 
-  const { results } = await client.search(query, {
-    userId,
+  const { results } = await mem.search(query, {
+    userId: String(chatId),
     topK: 5,
   });
 
