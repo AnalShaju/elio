@@ -1,2 +1,17 @@
 node_modules/
+
+# Secrets
 .env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.cursor/

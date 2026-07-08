@@ -47,9 +47,9 @@ export async function retrieveMemory(chatId, query) {
   if (!mem) return [];
 
   const { results } = await mem.search(query, {
-    userId: String(chatId),
+    filters: { user_id: String(chatId) },
     topK: 5,
   });
 
-  return results.map((item) => item.memory).filter(Boolean);
+  return (results || []).map((item) => item.memory).filter(Boolean);
 }

@@ -16,11 +16,7 @@ import {
   replyWithSearch,
   searchQueryNeedsLocation,
 } from "./search.js";
-// Mem0 disabled while testing — uncomment before launch.
-// import {
-//   retrieveMemory,
-//   saveConversation,
-// } from "./memory.js";
+import { retrieveMemory, saveConversation } from "./memory.js";
 import { registerBotMenu, registerCommands } from "./commands.js";
 import {
   loadConversationContext,
@@ -828,15 +824,13 @@ async function sendSequence(ctx, messages) {
 }
 
 async function fetchMemories(chatId, query, userName = null) {
-  // Mem0 disabled while testing — uncomment before launch.
-  // try {
-  //   const raw = await retrieveMemory(chatId, query);
-  //   return filterNameMemories(raw, userName);
-  // } catch (err) {
-  //   console.error("Mem0 retrieve error:", err.message);
-  //   return [];
-  // }
-  return filterNameMemories([], userName);
+  try {
+    const raw = await retrieveMemory(chatId, query);
+    return filterNameMemories(raw, userName);
+  } catch (err) {
+    console.error("Mem0 retrieve error:", err.message);
+    return filterNameMemories([], userName);
+  }
 }
 
 async function sendBubbles(ctx, reply) {
@@ -868,12 +862,11 @@ async function sendEventReply(ctx, event, userMessage = "") {
 
   await saveMessage(chatId, "assistant", reply);
 
-  // Mem0 disabled while testing — uncomment before launch.
-  // try {
-  //   await saveConversation(chatId, userMessage, reply);
-  // } catch (err) {
-  //   console.error("Mem0 save error:", err.message);
-  // }
+  try {
+    await saveConversation(chatId, userMessage, reply);
+  } catch (err) {
+    console.error("Mem0 save error:", err.message);
+  }
 
   await sendBubbles(ctx, reply);
   void maybeRollConversationSummary(chatId);
@@ -1108,12 +1101,11 @@ async function handleUserMessage(ctx, userMessage) {
     console.error("Supabase save failed:", err.message);
   }
 
-  // Mem0 disabled while testing — uncomment before launch.
-  // try {
-  //   await saveConversation(chatId, userMessage, reply);
-  // } catch (err) {
-  //   console.error("Mem0 save error:", err.message);
-  // }
+  try {
+    await saveConversation(chatId, userMessage, reply);
+  } catch (err) {
+    console.error("Mem0 save error:", err.message);
+  }
 
   await sendBubbles(ctx, reply);
   void maybeRollConversationSummary(chatId);
