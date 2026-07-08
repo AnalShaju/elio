@@ -1,6 +1,6 @@
 import { tavily } from "@tavily/core";
 import dotenv from "dotenv";
-import { getChatReply, getChatReplyWithSearch } from "./llm.js";
+import { getChatReplyWithSearch } from "./llm.js";
 
 dotenv.config();
 
@@ -11,6 +11,57 @@ if (!API_KEY) {
 }
 
 const client = tavily({ apiKey: API_KEY });
+
+const SEARCH_TOPIC =
+  /\b(weather|forecast|temperature|rain|raining|snow|humidity|news|score|scores|match|price|prices|stock)\b/i;
+
+export function findSearchRequestInHistory(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].role !== "user") continue;
+    const text = history[i].content;
+    if (SEARCH_TOPIC.test(text)) return text;
+  }
+  return null;
+}
+
+export function assistantAskedForSearchLocation(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "assistant") continue;
+
+    const text = msg.content;
+    const askedPlace = /\b(which city|what city|where|which place|your city)\b/i.test(
+      text,
+    );
+    if (!askedPlace) return false;
+
+    if (SEARCH_TOPIC.test(text)) return true;
+
+    return Boolean(findSearchRequestInHistory(history.slice(0, i)));
+  }
+  return false;
+}
+
+export function buildSearchQuery(place, originalRequest) {
+  const placeName = String(place || "").trim();
+  const req = String(originalRequest || "").trim();
+  const timeHint = req.match(
+    /\b(tomorrow|today|tonight|this week|next week)\b/i,
+  )?.[0];
+
+  if (/\b(weather|forecast|temperature|rain|raining)\b/i.test(req)) {
+    return `weather forecast ${placeName}${timeHint ? ` ${timeHint}` : ""}`.trim();
+  }
+
+  return `${req} ${placeName}`.trim();
+}
+
+export function searchQueryNeedsLocation(query) {
+  const q = String(query || "").trim();
+  if (!/\b(weather|forecast|temperature|rain|raining)\b/i.test(q)) return false;
+  if (/\b(in|at|for)\s+[A-Za-z]{3,}/i.test(q)) return false;
+  return q.split(/\s+/).length <= 5;
+}
 
 function formatSearchResults(results) {
   if (!results || results.length === 0) {
@@ -26,7 +77,7 @@ function formatSearchResults(results) {
     .join("\n\n");
 }
 
-export async function searchWeb(query) {
+async function searchWeb(query) {
   const response = await client.search(query, {
     maxResults: 5,
     searchDepth: "basic",
@@ -40,17 +91,16 @@ export async function replyWithSearch(
   history = [],
   memories = [],
   query,
+  conversationSummary = null,
+  userName = null,
 ) {
-  try {
-    const searchResults = await searchWeb(query);
-    return getChatReplyWithSearch(
-      userMessage,
-      history,
-      memories,
-      searchResults,
-    );
-  } catch (err) {
-    console.error("Search error:", err.message);
-    return getChatReply(userMessage, history, memories);
-  }
+  const searchResults = await searchWeb(query);
+  return getChatReplyWithSearch(
+    userMessage,
+    history,
+    memories,
+    searchResults,
+    conversationSummary,
+    userName,
+  );
 }

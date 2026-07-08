@@ -2,25 +2,37 @@ import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
 import { composeReply, decideMessage, getChatReply, isUsableReply, splitIntoBubbles } from "./llm.js";
-import { replyWithSearch } from "./search.js";
+import {
+  assistantAskedForSearchLocation,
+  buildSearchQuery,
+  findSearchRequestInHistory,
+  replyWithSearch,
+  searchQueryNeedsLocation,
+} from "./search.js";
 // Mem0 disabled while testing — uncomment before launch.
 // import {
-//   isMemoryEnabled,
 //   retrieveMemory,
 //   saveConversation,
 // } from "./memory.js";
 import { registerBotMenu, registerCommands } from "./commands.js";
 import {
+  loadConversationContext,
+  maybeRollConversationSummary,
+} from "./context.js";
+import {
   askForTimezone,
   assistantAskedForTimezone,
   continuePendingReminder,
   continuePendingTimezone,
+  clearPendingReminderState,
   findReminderInHistory,
   hasPendingReminder,
   hasPendingTimezone,
+  inferTimeCorrectionPhrase,
   looksLikePlaceAnswer,
   parseReminderRequest,
   replyAsksForTimezone,
+  resolveReminderAt,
   resumePendingTimezone,
   startReminder,
   startReminderScheduler,
@@ -28,14 +40,17 @@ import {
 } from "./scheduler.js";
 import {
   ensureUser,
+  cancelReminderById,
+  findPendingByTitle,
   getLastPendingReminder,
   getPendingReminders,
-  getRecentMessages,
   getUserName,
   getUserTimezone,
   saveMessage,
   saveReminder,
   updateLastPendingReminder,
+  updatePendingReminderTime,
+  updateUserName,
   updateUserTimezone,
 } from "./supabase.js";
 
@@ -45,7 +60,9 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-const MAX_HISTORY = 20;
+const DEBOUNCE_MS = 4000;
+
+const messageBuffers = new Map();
 
 if (!BOT_TOKEN || !WEBHOOK_URL || !process.env.OPENROUTER_API_KEY) {
   console.error(
@@ -76,6 +93,81 @@ function isNameQuestion(text) {
     q === "do you know my name" ||
     q === "tell me my name"
   );
+}
+
+function assistantAskedForName(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "assistant") continue;
+    return /\b(your name|what should i call you|what do i call you|what(?:'s| is) your name|don't know your name|don't have your name)\b/i.test(
+      msg.content,
+    );
+  }
+  return false;
+}
+
+function extractProvidedName(text) {
+  const t = String(text || "").trim();
+  const patterns = [
+    /^(?:my name is|call me|i am|i'm|im)\s+(.+)$/i,
+    /^it's\s+(.+)$/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = t.match(pattern);
+    if (match) {
+      return match[1].replace(/[.!?,]+$/, "").trim();
+    }
+  }
+
+  return null;
+}
+
+function looksLikeNameAnswer(text) {
+  const t = String(text || "").trim();
+  if (t.length < 1 || t.length > 40) return false;
+  if (/[?]/.test(t)) return false;
+  if (/\b(remind|when|what|why|how|tomorrow|today|weather)\b/i.test(t)) {
+    return false;
+  }
+  if (/^\d+$/.test(t)) return false;
+  return /^[\p{L}\p{M}'\-\s]+$/u.test(t);
+}
+
+function filterNameMemories(memories, userName) {
+  if (!userName) return memories;
+  // users.name is authoritative — drop Mem0 name facts so they can't override it.
+  return memories.filter((item) => {
+    const s = String(item).toLowerCase();
+    return !/\b(user(?:'s)? name|their name is|name is|called them)\b/.test(s);
+  });
+}
+
+async function resolveAndMaybeSaveUserName(chatId, userMessage, previousHistory) {
+  let name = await getUserName(chatId);
+
+  const explicit = extractProvidedName(userMessage);
+  if (explicit && explicit.length >= 2) {
+    const saved = await updateUserName(chatId, explicit);
+    if (saved) {
+      console.log("User name saved from chat:", saved);
+      return saved;
+    }
+  }
+
+  if (
+    !name &&
+    looksLikeNameAnswer(userMessage) &&
+    assistantAskedForName(previousHistory)
+  ) {
+    const saved = await updateUserName(chatId, userMessage.trim());
+    if (saved) {
+      console.log("User name saved from follow-up:", saved);
+      return saved;
+    }
+  }
+
+  return name;
 }
 
 const CORRECTION_HINT =
@@ -125,8 +217,15 @@ function inferCorrectedTitle(userMessage, previousTitle) {
 }
 
 function coerceReminderDecision(decision, userMessage) {
-  if (decision.type === "reminder") return decision;
+  if (
+    decision.type === "reminder" ||
+    decision.type === "reminder_cancel" ||
+    decision.type === "multi"
+  ) {
+    return decision;
+  }
   if (decision.type !== "chat" && decision.type !== "ask") return decision;
+  if (userMessage.includes("\n")) return decision;
 
   const parsed = parseReminderRequest(userMessage);
   if (!parsed) return decision;
@@ -139,6 +238,50 @@ function coerceReminderDecision(decision, userMessage) {
   };
 }
 
+async function persistReminderIfReady(chatId, result) {
+  if (!result?.remind_at) return;
+  await saveReminder(chatId, result.title, result.remind_at);
+  console.log("Reminder saved:", result.title, "at", result.remind_at);
+}
+
+function formatPendingItems(pending, timezone) {
+  return pending.map((row) => ({
+    title: row.title,
+    when: formatReminderTime(row.remind_at, timezone),
+  }));
+}
+
+async function tryApplyReminderTimeCorrection(
+  chatId,
+  userMessage,
+  history,
+) {
+  const last = await getLastPendingReminder(chatId);
+  if (!last) return null;
+
+  if (new Date(last.remind_at).getTime() <= Date.now()) return null;
+
+  const timezone = await getUserTimezone(chatId);
+  if (!timezone) return null;
+
+  const phrase = inferTimeCorrectionPhrase(
+    userMessage,
+    history,
+    last.remind_at,
+    timezone,
+  );
+  if (!phrase) return null;
+
+  const remindAt = resolveReminderAt(phrase, timezone);
+  if (!remindAt) return null;
+
+  if (new Date(remindAt).getTime() === new Date(last.remind_at).getTime()) {
+    return null;
+  }
+
+  return updatePendingReminderTime(last.id, remindAt);
+}
+
 async function tryApplyReminderCorrection(chatId, userMessage) {
   const last = await getLastPendingReminder(chatId);
   if (!last) return null;
@@ -149,6 +292,400 @@ async function tryApplyReminderCorrection(chatId, userMessage) {
   if (!newTitle || newTitle === last.title) return null;
 
   return updateLastPendingReminder(chatId, newTitle);
+}
+
+// "cancel both / all / the reminders" — user wants every pending one gone.
+function wantsCancelAll(text) {
+  const t = String(text || "").trim().toLowerCase();
+  return /\b(both|all|everything|every ?one|each of them|all of them|all reminders|the reminders|my reminders)\b/.test(
+    t,
+  );
+}
+
+// Returns the reminders to cancel. wantsAll flags a multi-cancel so the caller
+// confirms from the actual DB result instead of trusting the LLM's reply text.
+async function resolveCancelTargets(chatId, userMessage, titleHint) {
+  const pending = await getPendingReminders(chatId);
+  if (pending.length === 0) return { pending, targets: [], wantsAll: false };
+
+  if (wantsCancelAll(userMessage)) {
+    return { pending, targets: pending, wantsAll: true };
+  }
+
+  if (titleHint) {
+    const match = await findPendingByTitle(chatId, titleHint);
+    return { pending, targets: match ? [match] : [], wantsAll: false };
+  }
+
+  if (pending.length === 1) {
+    return { pending, targets: [pending[0]], wantsAll: false };
+  }
+
+  return { pending, targets: [], wantsAll: false };
+}
+
+async function cancelPendingReminder(
+  chatId,
+  userMessage,
+  previousHistory,
+  memories,
+  routedReply = null,
+  titleHint = null,
+  conversationSummary = null,
+  userName = null,
+) {
+  clearPendingReminderState(chatId);
+
+  const { pending, targets, wantsAll } = await resolveCancelTargets(
+    chatId,
+    userMessage,
+    titleHint,
+  );
+
+  if (targets.length === 0) {
+    if (pending.length > 1) {
+      const timezone = (await getUserTimezone(chatId)) || "UTC";
+      const items = formatPendingItems(pending, timezone);
+      console.log("Reminder cancel ambiguous — multiple active, no clear match");
+      return composeReply(
+        { type: "reminder_cancel_ambiguous", items },
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
+    }
+
+    console.log("Reminder cancel skipped — no matching active reminder");
+    return composeReply(
+      { type: "reminder_cancel_none" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  // Cancel every target and confirm from what the DB actually flipped, so the
+  // reply can never claim a cancellation that didn't persist.
+  const cancelled = [];
+  for (const target of targets) {
+    const row = await cancelReminderById(target.id);
+    if (row) cancelled.push(row);
+  }
+
+  if (cancelled.length === 0) {
+    console.log("Reminder cancel skipped — rows already completed");
+    return composeReply(
+      { type: "reminder_cancel_none" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  console.log("Reminders cancelled:", cancelled.map((c) => c.title).join(", "));
+
+  // Multiple cancelled (or user asked for all): backend composes the reply from
+  // the real result — do NOT trust routedReply, which may overstate what happened.
+  if (cancelled.length > 1 || wantsAll) {
+    return composeReply(
+      { type: "reminder_cancelled_multi", titles: cancelled.map((c) => c.title) },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  return (
+    routedReply ||
+    (await composeReply(
+      { type: "reminder_cancelled", title: cancelled[0].title },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    ))
+  );
+}
+
+function joinReplies(parts) {
+  return parts
+    .filter((part) => isUsableReply(part))
+    .map((part) => String(part).trim())
+    .filter(Boolean)
+    .join(" | ");
+}
+
+async function fulfillReminderDecision(
+  chatId,
+  decision,
+  userMessage,
+  previousHistory,
+  memories,
+  conversationSummary = null,
+  userName = null,
+) {
+  if (decision.invalid) {
+    return composeReply(
+      { type: "reminder_parse_failed" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  const timezone = await getUserTimezone(chatId);
+
+  if (!timezone) {
+    const event = askForTimezone(
+      chatId,
+      decision.title,
+      decision.time_phrase,
+      [...previousHistory, { role: "user", content: userMessage }],
+    );
+    return composeReply(
+      event,
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  const result = startReminder(
+    chatId,
+    decision.title,
+    decision.time_phrase,
+    timezone,
+  );
+
+  if (result.remind_at) {
+    await persistReminderIfReady(chatId, result);
+  }
+
+  return composeReply(
+    result.event,
+    userMessage,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  );
+}
+
+async function runSearchReply(
+  userMessage,
+  previousHistory,
+  memories,
+  query,
+  conversationSummary = null,
+  userName = null,
+) {
+  try {
+    return await replyWithSearch(
+      userMessage,
+      previousHistory,
+      memories,
+      query,
+      conversationSummary,
+      userName,
+    );
+  } catch (err) {
+    console.error("Search error:", err.message);
+    return composeReply(
+      { type: "search_failed" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+}
+
+async function fulfillSearchDecision(
+  decision,
+  userMessage,
+  previousHistory,
+  memories,
+  conversationSummary = null,
+  userName = null,
+) {
+  if (searchQueryNeedsLocation(decision.query)) {
+    return composeReply(
+      { type: "search_location_needed", topic: decision.query },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  return runSearchReply(
+    userMessage,
+    previousHistory,
+    memories,
+    decision.query,
+    conversationSummary,
+    userName,
+  );
+}
+
+async function fulfillRoutedDecision(
+  chatId,
+  decision,
+  userMessage,
+  previousHistory,
+  memories,
+  { applyCorrection = false, conversationSummary = null, userName = null } = {},
+) {
+  if (decision.type === "ask") {
+    return decision.reply;
+  }
+
+  if (decision.type === "reminder") {
+    return fulfillReminderDecision(
+      chatId,
+      decision,
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  if (decision.type === "reminder_update") {
+    const timezone = await getUserTimezone(chatId);
+    let updated = null;
+
+    if (timezone && decision.time_phrase) {
+      const last = await getLastPendingReminder(chatId);
+      const remindAt = resolveReminderAt(decision.time_phrase, timezone);
+      if (last && remindAt) {
+        updated = await updatePendingReminderTime(last.id, remindAt);
+      }
+    }
+
+    if (!updated) {
+      updated = await updateLastPendingReminder(chatId, decision.title);
+    }
+
+    if (updated) {
+      console.log(
+        "Reminder updated:",
+        updated.title,
+        "at",
+        updated.remind_at,
+      );
+    } else {
+      console.log("Reminder update skipped — no pending reminder");
+    }
+
+    return decision.reply;
+  }
+
+  if (decision.type === "search") {
+    return fulfillSearchDecision(
+      decision,
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+    );
+  }
+
+  if (decision.type === "chat") {
+    let reply = decision.reply;
+
+    if (applyCorrection) {
+      const timezone = await getUserTimezone(chatId);
+      if (!timezone && replyAsksForTimezone(reply)) {
+        const pending = parseReminderRequest(userMessage);
+        if (pending) {
+          askForTimezone(
+            chatId,
+            pending.title,
+            pending.timePhrase,
+            [...previousHistory, { role: "user", content: userMessage }],
+          );
+          console.log(
+            "Registered timezone flow from chat routing:",
+            pending.title,
+          );
+        }
+      }
+
+      const corrected = await tryApplyReminderCorrection(chatId, userMessage);
+      if (corrected) {
+        console.log(
+          "Reminder corrected:",
+          corrected.previousTitle,
+          "->",
+          corrected.title,
+        );
+      }
+
+      const timeCorrected = await tryApplyReminderTimeCorrection(
+        chatId,
+        userMessage,
+        [...previousHistory, { role: "user", content: userMessage }],
+      );
+      if (timeCorrected) {
+        console.log(
+          "Reminder time corrected:",
+          timeCorrected.title,
+          "at",
+          timeCorrected.remind_at,
+        );
+      }
+    }
+
+    return reply;
+  }
+
+  return decision.reply ?? null;
+}
+
+async function fulfillMultiDecision(
+  chatId,
+  actions,
+  userMessage,
+  previousHistory,
+  memories,
+  conversationSummary = null,
+  userName = null,
+) {
+  const parts = [];
+
+  for (const action of actions) {
+    const part = await fulfillRoutedDecision(
+      chatId,
+      action,
+      userMessage,
+      previousHistory,
+      memories,
+      { conversationSummary, userName },
+    );
+    if (isUsableReply(part)) {
+      parts.push(part);
+    }
+  }
+
+  return joinReplies(parts);
 }
 
 function isReminderStatusQuestion(text) {
@@ -164,6 +701,8 @@ async function buildReminderStatusReply(
   userMessage,
   previousHistory,
   memories,
+  conversationSummary = null,
+  userName = null,
 ) {
   const pending = await getPendingReminders(chatId);
   const timezone = (await getUserTimezone(chatId)) || "UTC";
@@ -174,19 +713,20 @@ async function buildReminderStatusReply(
       userMessage,
       previousHistory,
       memories,
+      conversationSummary,
+      userName,
     );
   }
 
-  const items = pending.map((row) => ({
-    title: row.title,
-    when: formatReminderTime(row.remind_at, timezone),
-  }));
+  const items = formatPendingItems(pending, timezone);
 
   return composeReply(
     { type: "reminder_status", items },
     userMessage,
     previousHistory,
     memories,
+    conversationSummary,
+    userName,
   );
 }
 
@@ -212,15 +752,22 @@ async function sendSequence(ctx, messages) {
   }
 }
 
+async function fetchMemories(chatId, query, userName = null) {
+  // Mem0 disabled while testing — uncomment before launch.
+  // try {
+  //   const raw = await retrieveMemory(chatId, query);
+  //   return filterNameMemories(raw, userName);
+  // } catch (err) {
+  //   console.error("Mem0 retrieve error:", err.message);
+  //   return [];
+  // }
+  return filterNameMemories([], userName);
+}
+
 async function sendBubbles(ctx, reply) {
   const bubbles = splitIntoBubbles(reply);
   if (bubbles.length === 0) return;
   await sendSequence(ctx, bubbles);
-}
-
-function getMemories() {
-  // Mem0 disabled while testing — uncomment before launch.
-  return [];
 }
 
 async function sendEventReply(ctx, event, userMessage = "") {
@@ -231,27 +778,44 @@ async function sendEventReply(ctx, event, userMessage = "") {
     await saveMessage(chatId, "user", userMessage);
   }
 
-  const history = await getRecentMessages(chatId, MAX_HISTORY);
+  const { recentMessages, summary: conversationSummary } =
+    await loadConversationContext(chatId);
+  const userName = await getUserName(chatId);
   const reply = await composeReply(
     event,
     userMessage,
-    history.slice(0, -1),
-    getMemories(),
+    recentMessages.slice(0, -1),
+    await fetchMemories(chatId, userMessage, userName),
+    conversationSummary,
+    userName,
   );
 
   await saveMessage(chatId, "assistant", reply);
+
+  // Mem0 disabled while testing — uncomment before launch.
+  // try {
+  //   await saveConversation(chatId, userMessage, reply);
+  // } catch (err) {
+  //   console.error("Mem0 save error:", err.message);
+  // }
+
   await sendBubbles(ctx, reply);
+  void maybeRollConversationSummary(chatId);
 }
 
 async function sendErrorReply(ctx, userMessage = "") {
   try {
     const chatId = ctx.chat.id;
-    const history = await getRecentMessages(chatId, MAX_HISTORY);
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
     const reply = await composeReply(
       { type: "error_generic" },
       userMessage,
-      history.slice(0, -1),
-      getMemories(),
+      recentMessages.slice(0, -1),
+      await fetchMemories(chatId, userMessage, userName),
+      conversationSummary,
+      userName,
     );
     await sendBubbles(ctx, reply);
   } catch (sendErr) {
@@ -271,195 +835,159 @@ async function handleUserMessage(ctx, userMessage) {
 
   await saveMessage(chatId, "user", userMessage);
 
-  const history = await getRecentMessages(chatId, MAX_HISTORY);
-  const previousHistory = history.slice(0, -1);
-  const memories = getMemories();
+  const { recentMessages, summary: conversationSummary } =
+    await loadConversationContext(chatId);
+  const previousHistory = recentMessages.slice(0, -1);
+  const userName = await resolveAndMaybeSaveUserName(
+    chatId,
+    userMessage,
+    previousHistory,
+  );
+  const memories = await fetchMemories(chatId, userMessage, userName);
 
   let reply;
 
   if (isNameQuestion(userMessage)) {
-    const name = await getUserName(chatId);
     reply = await composeReply(
-      name ? { type: "name_known", name } : { type: "name_unknown" },
+      userName ? { type: "name_known", name: userName } : { type: "name_unknown" },
       userMessage,
       previousHistory,
       memories,
+      conversationSummary,
+      userName,
     );
   } else if (
-    hasPendingTimezone(chatId) ||
-    (!(await getUserTimezone(chatId)) &&
-      looksLikePlaceAnswer(userMessage) &&
-      assistantAskedForTimezone(previousHistory) &&
-      findReminderInHistory(previousHistory))
+    looksLikePlaceAnswer(userMessage) &&
+    assistantAskedForSearchLocation(previousHistory)
   ) {
-    if (!hasPendingTimezone(chatId)) {
-      const recovered = findReminderInHistory(previousHistory);
-      console.log("Recovered pending reminder from history:", recovered.title);
-      resumePendingTimezone(chatId, recovered.title, recovered.timePhrase);
-    }
+    const original = findSearchRequestInHistory(previousHistory);
+    const query = buildSearchQuery(userMessage, original || userMessage);
+    console.log("Search recovered from place follow-up:", query);
 
-    const result = continuePendingTimezone(chatId, userMessage);
-
-    if (result?.timezone) {
-      await updateUserTimezone(chatId, result.timezone);
-      console.log("Timezone saved:", result.timezone);
-    }
-
-    if (result?.remind_at) {
-      await saveReminder(chatId, result.title, result.remind_at);
-      console.log("Reminder saved:", result.title, "at", result.remind_at);
-    }
-
-    reply = await composeReply(
-      result?.event || { type: "pending_timezone_retry" },
+    reply = await runSearchReply(
       userMessage,
       previousHistory,
       memories,
-    );
-  } else if (hasPendingReminder(chatId)) {
-    const timezone = await getUserTimezone(chatId);
-    const result = continuePendingReminder(chatId, userMessage, timezone);
-
-    if (result?.remind_at) {
-      await saveReminder(chatId, result.title, result.remind_at);
-      console.log("Reminder saved:", result.title, "at", result.remind_at);
-    }
-
-    reply = await composeReply(
-      result?.event || { type: "pending_reminder_retry" },
-      userMessage,
-      previousHistory,
-      memories,
-    );
-  } else if (isReminderStatusQuestion(userMessage)) {
-    reply = await buildReminderStatusReply(
-      chatId,
-      userMessage,
-      previousHistory,
-      memories,
+      query,
+      conversationSummary,
+      userName,
     );
   } else {
-    // Mem0 disabled while testing — uncomment before launch.
-    // if (isMemoryEnabled()) {
-    //   try {
-    //     memories = await retrieveMemory(chatId, userMessage);
-    //   } catch (err) {
-    //     console.error("Mem0 retrieve error:", err.message);
-    //   }
-    // }
-
     let decision = coerceReminderDecision(
-      await decideMessage(userMessage, previousHistory, memories),
-      userMessage,
-    );
-
-    if (decision.type === "ask") {
-      reply = decision.reply;
-    } else if (decision.type === "reminder") {
-      if (decision.invalid) {
-        reply = await composeReply(
-          { type: "reminder_parse_failed" },
-          userMessage,
-          previousHistory,
-          memories,
-        );
-      } else {
-        const timezone = await getUserTimezone(chatId);
-
-        if (!timezone) {
-          const event = askForTimezone(
-            chatId,
-            decision.title,
-            decision.time_phrase,
-          );
-          reply = await composeReply(
-            event,
-            userMessage,
-            previousHistory,
-            memories,
-          );
-        } else {
-          const result = startReminder(
-            chatId,
-            decision.title,
-            decision.time_phrase,
-            timezone,
-          );
-
-          if (result.remind_at) {
-            await saveReminder(chatId, result.title, result.remind_at);
-            console.log("Reminder saved:", result.title, "at", result.remind_at);
-          }
-
-          reply = await composeReply(
-            result.event,
-            userMessage,
-            previousHistory,
-            memories,
-          );
-        }
-      }
-    } else if (decision.type === "reminder_update") {
-      const updated = await updateLastPendingReminder(chatId, decision.title);
-
-      if (updated) {
-        console.log(
-          "Reminder updated:",
-          updated.previousTitle,
-          "->",
-          updated.title,
-        );
-      } else {
-        console.log("Reminder update skipped — no pending reminder");
-      }
-
-      reply = decision.reply;
-    } else if (decision.type === "search") {
-      reply = await replyWithSearch(
+      await decideMessage(
         userMessage,
         previousHistory,
         memories,
-        decision.query,
+        conversationSummary,
+        userName,
+      ),
+      userMessage,
+    );
+
+    if (decision.type === "reminder_cancel") {
+      reply = await cancelPendingReminder(
+        chatId,
+        userMessage,
+        previousHistory,
+        memories,
+        decision.reply,
+        decision.title,
+        conversationSummary,
+        userName,
       );
-    } else {
-      reply = decision.reply;
-
-      const timezone = await getUserTimezone(chatId);
-      if (!timezone && replyAsksForTimezone(reply)) {
-        const pending = parseReminderRequest(userMessage);
-        if (pending) {
-          askForTimezone(chatId, pending.title, pending.timePhrase);
-          console.log(
-            "Registered timezone flow from chat routing:",
-            pending.title,
-          );
-        }
-      }
-
-      const corrected = await tryApplyReminderCorrection(chatId, userMessage);
-      if (corrected) {
-        console.log(
-          "Reminder corrected:",
-          corrected.previousTitle,
-          "->",
-          corrected.title,
+    } else if (
+      hasPendingTimezone(chatId) ||
+      (!(await getUserTimezone(chatId)) &&
+        looksLikePlaceAnswer(userMessage) &&
+        assistantAskedForTimezone(previousHistory) &&
+        findReminderInHistory(previousHistory))
+    ) {
+      if (!hasPendingTimezone(chatId)) {
+        const recovered = findReminderInHistory(previousHistory);
+        console.log("Recovered pending reminder from history:", recovered.title);
+        resumePendingTimezone(
+          chatId,
+          recovered.title,
+          recovered.timePhrase,
+          previousHistory,
         );
       }
-    }
 
-    // Mem0 disabled while testing — uncomment before launch.
-    // if (isMemoryEnabled()) {
-    //   try {
-    //     await saveConversation(chatId, userMessage, reply);
-    //   } catch (err) {
-    //     console.error("Mem0 save error:", err.message);
-    //   }
-    // }
+      const result = continuePendingTimezone(chatId, userMessage);
+
+      if (result?.timezone) {
+        await updateUserTimezone(chatId, result.timezone);
+        console.log("Timezone saved:", result.timezone);
+      }
+
+      if (result?.remind_at) {
+        await persistReminderIfReady(chatId, result);
+      }
+
+      reply = await composeReply(
+        result?.event || { type: "pending_timezone_retry" },
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
+    } else if (hasPendingReminder(chatId)) {
+      const timezone = await getUserTimezone(chatId);
+      const result = continuePendingReminder(chatId, userMessage, timezone);
+
+      if (result?.remind_at) {
+        await persistReminderIfReady(chatId, result);
+      }
+
+      reply = await composeReply(
+        result?.event || { type: "pending_reminder_retry" },
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
+    } else if (isReminderStatusQuestion(userMessage)) {
+      reply = await buildReminderStatusReply(
+        chatId,
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
+    } else if (decision.type === "multi") {
+      reply = await fulfillMultiDecision(
+        chatId,
+        decision.actions,
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
+    } else {
+      reply = await fulfillRoutedDecision(
+        chatId,
+        decision,
+        userMessage,
+        previousHistory,
+        memories,
+        { applyCorrection: true, conversationSummary, userName },
+      );
+    }
   }
 
   if (!isUsableReply(reply)) {
     try {
-      reply = await getChatReply(userMessage, previousHistory, memories);
+      reply = await getChatReply(
+        userMessage,
+        previousHistory,
+        memories,
+        conversationSummary,
+        userName,
+      );
     } catch (err) {
       console.error("Chat fallback failed:", err.message);
       reply = "hey — something glitched on my end. try again?";
@@ -471,7 +999,52 @@ async function handleUserMessage(ctx, userMessage) {
   } catch (err) {
     console.error("Supabase save failed:", err.message);
   }
+
+  // Mem0 disabled while testing — uncomment before launch.
+  // try {
+  //   await saveConversation(chatId, userMessage, reply);
+  // } catch (err) {
+  //   console.error("Mem0 save error:", err.message);
+  // }
+
   await sendBubbles(ctx, reply);
+  void maybeRollConversationSummary(chatId);
+}
+
+function enqueueDebouncedMessage(ctx, text) {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+
+  let entry = messageBuffers.get(userId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    entry.messages.push(text);
+    entry.ctx = ctx;
+  } else {
+    entry = { messages: [text], timer: null, ctx };
+    messageBuffers.set(userId, entry);
+  }
+
+  entry.timer = setTimeout(() => {
+    void flushDebouncedMessages(userId);
+  }, DEBOUNCE_MS);
+}
+
+async function flushDebouncedMessages(userId) {
+  const entry = messageBuffers.get(userId);
+  if (!entry) return;
+
+  messageBuffers.delete(userId);
+
+  const combined = entry.messages.join("\n");
+  const ctx = entry.ctx;
+
+  try {
+    await handleUserMessage(ctx, combined);
+  } catch (err) {
+    console.error("Error:", err.message, err.cause?.message || "");
+    await sendErrorReply(ctx, combined);
+  }
 }
 
 async function sendMediaEventReply(ctx, event) {
@@ -507,13 +1080,7 @@ bot.on("document", async (ctx) => {
 
 bot.on("sticker", async (ctx) => {
   const emoji = ctx.message.sticker?.emoji || "sticker";
-
-  try {
-    await handleUserMessage(ctx, emoji);
-  } catch (err) {
-    console.error("Error:", err.message, err.cause?.message || "");
-    await sendErrorReply(ctx, emoji);
-  }
+  enqueueDebouncedMessage(ctx, emoji);
 });
 
 bot.start(async (ctx) => {
@@ -539,12 +1106,7 @@ bot.start(async (ctx) => {
 });
 
 bot.on("text", async (ctx) => {
-  try {
-    await handleUserMessage(ctx, ctx.message.text);
-  } catch (err) {
-    console.error("Error:", err.message, err.cause?.message || "");
-    await sendErrorReply(ctx, ctx.message.text);
-  }
+  enqueueDebouncedMessage(ctx, ctx.message.text);
 });
 
 const app = express();

@@ -14,19 +14,8 @@ const SYSTEM_PROMPT = readFileSync(
 ).trim();
 
 const API_URL = "https://openrouter.ai/api/v1/chat/completions";
-// Chat/compose model — cheap for normal replies. Override with OPENROUTER_MODEL.
-const MODEL = process.env.OPENROUTER_MODEL || "qwen/qwen-2.5-7b-instruct";
-const FALLBACK_MODELS = [
-  "meta-llama/llama-3.1-8b-instruct",
-  "google/gemini-2.5-flash-lite",
-];
-// Routing model — stronger JSON classification. Override with OPENROUTER_ROUTING_MODEL.
-const ROUTING_MODEL =
-  process.env.OPENROUTER_ROUTING_MODEL || "google/gemini-2.5-flash-lite";
-const ROUTING_FALLBACKS = [
-  "meta-llama/llama-3.1-8b-instruct",
-  "qwen/qwen-2.5-7b-instruct",
-];
+const MODEL =
+  process.env.OPENROUTER_MODEL || "anthropic/claude-sonnet-5";
 const TIMEOUT_MS = 30000;
 
 const PLAIN_TEXT_SUFFIX =
@@ -113,9 +102,9 @@ function cleanReply(raw) {
     return "";
   }
 
-  // chat/ask/reminder_update JSON — extract reply field if present.
+  // chat/ask/reminder_update/reminder_cancel JSON — extract reply field if present.
   if (
-    /^\{[\s\S]*"type"\s*:\s*"(chat|ask|reminder_update)"[\s\S]*\}$/i.test(
+    /^\{[\s\S]*"type"\s*:\s*"(chat|ask|reminder_update|reminder_cancel)"[\s\S]*\}$/i.test(
       stripped,
     )
   ) {
@@ -155,19 +144,67 @@ function cleanReply(raw) {
   return normalizeBubbleSeparators(lines.join(" | "));
 }
 
-export async function getChatReply(userMessage, history = [], memories = []) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
+function appendContextToSystem(
+  systemContent,
+  { memories = [], conversationSummary = null, userName = null } = {},
+) {
+  let content = systemContent;
 
-  if (!apiKey) {
-    throw new Error("OPENROUTER_API_KEY is missing in .env");
+  if (userName) {
+    content += `\n\nThe user's name is ${userName}. You already know this — use it confidently when relevant. Never say you don't know their name or ask what they're called.`;
   }
 
-  let systemContent = SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX;
+  if (conversationSummary) {
+    content += `\n\nEarlier conversation (compressed summary — not the latest messages):\n${conversationSummary}`;
+  }
 
   if (memories.length > 0) {
     const memoryList = memories.map((item) => `- ${item}`).join("\n");
-    systemContent += `\n\nThings you remember about this user:\n${memoryList}`;
+    content += `\n\nThings you remember about this user:\n${memoryList}`;
   }
+
+  return content;
+}
+
+export async function summarizeConversation(existingSummary, messages) {
+  if (!messages?.length) return existingSummary?.trim() || null;
+
+  const lines = messages
+    .map((m) => `${m.role}: ${String(m.content || "").trim()}`)
+    .join("\n");
+
+  const prompt = `Summarize the key facts, topics, and emotional context from this conversation chunk in 2-3 sentences, merging with the existing summary below if relevant.
+
+Existing summary:
+${existingSummary?.trim() || "(none)"}
+
+New messages to summarize:
+${lines}`;
+
+  const raw = await callLlm(
+    [{ role: "user", content: prompt }],
+    150,
+    0.2,
+    TIMEOUT_MS,
+    false,
+  );
+
+  const summary = cleanReply(raw);
+  return summary || existingSummary?.trim() || null;
+}
+
+export async function getChatReply(
+  userMessage,
+  history = [],
+  memories = [],
+  conversationSummary = null,
+  userName = null,
+) {
+  const systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
+    memories,
+    conversationSummary,
+    userName,
+  });
 
   const messages = [
     { role: "system", content: systemContent },
@@ -181,7 +218,7 @@ export async function getChatReply(userMessage, history = [], memories = []) {
 function describeEvent(event) {
   switch (event.type) {
     case "name_unknown":
-      return "The user asked what their name is. You don't know their name yet. Tell them naturally.";
+      return "The user asked what their name is and you genuinely don't know yet. Ask naturally, the way a friend would when meeting someone — curious and warm. Never say 'I don't have that information' or anything robotic.";
     case "name_known":
       return `The user asked what their name is. Their name is ${event.name}. Tell them naturally.`;
     case "welcome_new":
@@ -207,9 +244,11 @@ function describeEvent(event) {
         ? "You couldn't find that city. Ask them to try again."
         : "You couldn't find that place. Ask for a city or country name.";
     case "timezone_saved_reminder_set":
-      return `Their timezone is now saved (${event.timezone}). You also set a reminder: "${event.title}" at ${event.when}. Confirm both naturally.`;
+      return `Their timezone is now saved (${event.timezone}). You also set a reminder: "${event.title}" at ${event.when}. Confirm both naturally. Use the exact date/time in "${event.when}" — do not change today to tomorrow or vice versa.`;
     case "timezone_saved_reminder_pending":
       return `Their timezone is now saved (${event.timezone}). You still need to clarify the reminder time (see next part). ${describeEvent(event.next)}`;
+    case "reminder_time_needed":
+      return `The user wants a reminder but only gave a day, no time. Task: "${event.title}". Ask what time that day they want to be reminded. Do NOT invent a time or confirm the reminder yet.`;
     case "reminder_time_ambiguous":
       return `The time "${event.timeStr}" could mean morning or night. Ask which they meant.`;
     case "reminder_time_past":
@@ -219,7 +258,15 @@ function describeEvent(event) {
     case "reminder_time_still_ambiguous":
       return "You still aren't sure if they meant morning or night. Ask again simply.";
     case "reminder_saved":
-      return `You set a reminder: "${event.title}" at ${event.when}. Confirm naturally — include the time so they can verify.`;
+      return `You set a reminder: "${event.title}" at ${event.when}. Confirm naturally — include the exact time from "${event.when}" so they can verify. Do not change the date.`;
+    case "reminder_cancelled":
+      return `You cancelled their reminder: "${event.title}". Confirm it's gone — brief and natural. Do NOT set a new reminder.`;
+    case "reminder_cancelled_multi":
+      return `You cancelled these reminders: ${event.titles.map((t) => `"${t}"`).join(", ")}. Confirm they're all gone — brief and natural. Only mention these exact ones. Do NOT set any new reminder.`;
+    case "reminder_cancel_none":
+      return "They asked to cancel a reminder but you don't have a matching active one. Tell them naturally — nothing to cancel.";
+    case "reminder_cancel_ambiguous":
+      return `They want to cancel a reminder but have several active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Ask which one to cancel — do NOT guess or cancel any.`;
     case "reminder_parse_failed":
       return "You couldn't figure out their reminder request. Ask them to say it again.";
     case "reminder_fire":
@@ -228,6 +275,10 @@ function describeEvent(event) {
       return `User asks about their pending reminders. Active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Tell them clearly and naturally.`;
     case "reminder_status_empty":
       return "User asks about reminders but they have none pending. Tell them naturally.";
+    case "search_location_needed":
+      return `User wants live info (${event.topic || "weather"}) but didn't say which city or place. Ask which city — one short line, naturally. Do NOT pretend you looked it up.`;
+    case "search_failed":
+      return "A web search failed (weather/live info). Say you couldn't pull it up right now and they can try again in a moment — brief, not robotic.";
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
@@ -248,19 +299,15 @@ export async function composeReply(
   userMessage = "",
   history = [],
   memories = [],
+  conversationSummary = null,
+  userName = null,
 ) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-
-  if (!apiKey) {
-    throw new Error("OPENROUTER_API_KEY is missing in .env");
-  }
-
   let systemContent = `${SYSTEM_PROMPT}${PLAIN_TEXT_SUFFIX}\n\nSituation — write a natural reply for this (word it fresh each time, stay in character):\n${describeEvent(event)}`;
-
-  if (memories.length > 0) {
-    const memoryList = memories.map((item) => `- ${item}`).join("\n");
-    systemContent += `\n\nThings you remember about this user:\n${memoryList}`;
-  }
+  systemContent = appendContextToSystem(systemContent, {
+    memories,
+    conversationSummary,
+    userName,
+  });
 
   const messages = [
     { role: "system", content: systemContent },
@@ -279,19 +326,19 @@ export async function composeReply(
   return llmReply(messages, 250);
 }
 
-export async function decideMessage(userMessage, history = [], memories = []) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-
-  if (!apiKey) {
-    throw new Error("OPENROUTER_API_KEY is missing in .env");
-  }
-
+export async function decideMessage(
+  userMessage,
+  history = [],
+  memories = [],
+  conversationSummary = null,
+  userName = null,
+) {
   let systemContent = buildRoutingPrompt();
-
-  if (memories.length > 0) {
-    const memoryList = memories.map((item) => `- ${item}`).join("\n");
-    systemContent += `\n\nThings you remember about this user:\n${memoryList}`;
-  }
+  systemContent = appendContextToSystem(systemContent, {
+    memories,
+    conversationSummary,
+    userName,
+  });
 
   const messages = [
     { role: "system", content: systemContent },
@@ -299,29 +346,27 @@ export async function decideMessage(userMessage, history = [], memories = []) {
     { role: "user", content: userMessage },
   ];
 
-  let raw = await callLlm(messages, 400, 0.3, TIMEOUT_MS, true, {
-    model: ROUTING_MODEL,
-    fallbacks: ROUTING_FALLBACKS,
-  });
+  let raw = await callLlm(messages, 600, 0.3, TIMEOUT_MS, true);
   let decision = normalizeDecision(raw);
 
   if (isSoftFallback(decision)) {
-    raw = await callLlm(messages, 400, 0.2, TIMEOUT_MS, true, {
-      model: ROUTING_MODEL,
-      fallbacks: ROUTING_FALLBACKS,
-    });
+    raw = await callLlm(messages, 600, 0.2, TIMEOUT_MS, true);
     decision = normalizeDecision(raw);
   }
 
   if (decision.type === "needs_compose") {
-    return chatDecision(userMessage, history, memories);
+    return chatDecision(userMessage, history, memories, conversationSummary, userName);
+  }
+
+  if (decision.type === "multi") {
+    return decision;
   }
 
   if (
     decision.type === "reminder" &&
     (decision.invalid || !hasSpecificTimePhrase(decision.time_phrase))
   ) {
-    return chatDecision(userMessage, history, memories);
+    return chatDecision(userMessage, history, memories, conversationSummary, userName);
   }
 
   return decision;
@@ -341,20 +386,37 @@ function hasSpecificTimePhrase(phrase) {
   }
 
   if (/\b(morning|night|evening|noon|midnight)\b/.test(p)) return true;
+  if (
+    /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(p)
+  ) {
+    return true;
+  }
+  if (/\bnight before\b/.test(p)) return true;
   if (/\d{1,2}(:\d{2})?\s*(am|pm)\b/.test(p)) return true;
   if (/\d{1,2}(am|pm)\b/.test(p)) return true;
 
-  // Bare clock times like "9:59" or "9" — backend handles am/pm ambiguity.
-  if (/\b\d{1,2}(:\d{2})?\b/.test(p)) return true;
+  // Bare clock times — 9:59, 8:9, 8;09, or hour-only 8.
+  if (/\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\b/.test(p)) return true;
 
   return false;
 }
 
-async function chatDecision(userMessage, history, memories) {
-  // Untimed "reminder" → chat. Uses full brain.md via getChatReply (same personality as routing).
+async function chatDecision(
+  userMessage,
+  history,
+  memories,
+  conversationSummary = null,
+  userName = null,
+) {
   return {
     type: "chat",
-    reply: await getChatReply(userMessage, history, memories),
+    reply: await getChatReply(
+      userMessage,
+      history,
+      memories,
+      conversationSummary,
+      userName,
+    ),
   };
 }
 
@@ -364,9 +426,16 @@ For chat and ask: write the "reply" field using the full personality defined bel
 
 chat → {"type":"chat","reply":"..."}
 ask → {"type":"ask","reply":"..."} (one question only, same full personality)
+multi → {"type":"multi","actions":[...]} — user combines TWO OR MORE requests in one message. Each item in actions is a full reminder/search/chat/ask object (same shapes as above). Process in order. Use when they ask for a reminder AND something else (weather, a question, etc.) in the same message.
 reminder → {"type":"reminder","title":"task only","time_phrase":"user's time words exactly"} — NO reply field. Backend saves the reminder and generates confirmation.
-reminder_update → {"type":"reminder_update","title":"corrected task only","reply":"..."} — user is fixing a reminder they JUST set (e.g. mom→dad, whatsapp→instagram). Same scheduled time, no time_phrase. Include reply confirming the change.
+reminder_update → {"type":"reminder_update","title":"task only","time_phrase":"optional — only when user fixes the date or time (e.g. today vs tomorrow)","reply":"..."} — user is fixing a reminder they JUST set. Use time_phrase when they correct when (today/tomorrow/time). Title-only fixes (mom→dad) omit time_phrase. Include reply confirming the change.
+reminder_cancel → {"type":"reminder_cancel","title":"task to cancel","reply":"..."} — user explicitly wants to DROP a reminder they already have (today, tomorrow, any future time). Works in ANY language — you must detect cancel/forget intent yourself. ALWAYS put the task in "title": read it from what they said or from the conversation (e.g. they just set "call mom" then say "cancel it" → title is "call mom"). Backend only cancels when title matches an active reminder, or when they have exactly one active reminder and say "cancel it". Do NOT use reminder_update.
+Cancel MULTIPLE / ALL: if they say "cancel both", "cancel all", "cancel the reminders", or (after you asked which one) reply "both"/"all", still use reminder_cancel and set "title" to "" (empty). The backend cancels every active reminder and writes the confirmation — keep your "reply" generic ("done, cleared those for you") and do NOT list specific tasks, since the backend decides exactly which were removed.
 search → {"type":"search","query":"..."} (live info only: weather, news, scores, prices)
+
+Weather/live info WITHOUT a city or place → chat, ask which city naturally. Do NOT use search until you have a location.
+Weather WITH a place → search, e.g. {"type":"search","query":"weather tomorrow Bangalore"}
+If user already asked weather and you asked which city, their next message with just a place name is handled by the backend — you don't need to search-route that reply.
 
 Scheduled ping detection — use reminder type for ANY phrasing where the user wants a ping at a specific time. Examples (all → reminder, NOT chat):
 - "remind me at 9:22 to call mom"
@@ -375,19 +444,29 @@ Scheduled ping detection — use reminder type for ANY phrasing where the user w
 - "don't let me forget to take meds at 8am"
 - "9:22 call mom" / "tomorrow at 9 call john"
 
-NOT a reminder (use chat): task with no time — "i need to finish my assignment", "don't forget about X" with no when.
-NOT a reminder: "remind me to call mom" with no time — chat, maybe ask when.
+Reminder with a day/relative date but NO clock time ("remind me tomorrow to send the audit", "remind me friday to pay rent", "remind me tonight to call") → STILL a reminder. Set time_phrase to the day words exactly ("tomorrow", "friday", "tonight"). The backend then asks the user for the exact time — do NOT reply "noted"/"okay" in chat and do NOT invent a time.
+
+NOT a reminder (use chat): a task with NO time AND NO day at all — "i need to finish my assignment", "don't forget about X" with no when.
+"remind me to call mom" with no time and no day at all — chat, ask when.
+Multi-intent examples:
+- "remind me to pay rent on Friday and what's the weather that day" → {"type":"multi","actions":[{"type":"reminder","title":"pay rent","time_phrase":"Friday"},{"type":"chat","reply":"..."}]} — use chat for weather too far out or general; use search only for live near-term forecast with a place.
+- "flying to Bangalore next Friday, remind me the night before to pack, what's the weather usually like there" → {"type":"multi","actions":[{"type":"reminder","title":"pack","time_phrase":"night before next Friday"},{"type":"chat","reply":"..."}]} — typical climate = chat; include city from their message.
 reminder_update: user corrects a reminder from the last few messages — NOT a brand-new reminder.
+reminder_cancel: user explicitly withdraws a reminder — NOT a title change, NOT a new reminder. Detect cancel/forget intent in whatever language they use. Extract which task into "title" from their words or recent messages.
 
 CRITICAL — never fake a reminder in chat:
-- If the user wants a ping at a specific time, you MUST output type "reminder". NEVER output type "chat" with "done, i'll ping you", "got it, i'll remind you", etc. — that does NOT save the reminder.
+- If the user wants a ping, you MUST output type "reminder" — even when they gave a day but no clock time (route it with time_phrase set to the day). NEVER output type "chat" with "noted", "done, i'll ping you", "got it, i'll remind you", etc. — that does NOT save the reminder.
 - The confirmation message is sent by the backend after save. Your job in routing is only to classify and extract title + time_phrase.
 
-Priority: reminder_update > reminder > search > chat. Greetings = chat, not ask.
+Priority: reminder_cancel > reminder_update > multi > reminder > search > chat. Greetings = chat, not ask.
+If they set a reminder then immediately say to cancel/forget it (even in one debounced message with newlines), use reminder_cancel with the task in "title" — not reminder or reminder_update.
+Never cancel unless the user clearly wants to — normal chat about future plans is NOT reminder_cancel.
+
+Low-effort acknowledgments (any short flat reply — k, ok, hmm, mm, yeah, yha, lol, 👍, etc.) → chat, NEVER ask. They're not asking you anything. Reply in 1–5 words when you can; one short sentence max. No follow-up questions unless the thread is clearly mid-conversation and stuck. No paragraphs, no recap, no "anything else?" — match their energy.
 
 CRITICAL — routing format overrides the "reply with message text only" rule in personality:
 - Your entire response must be ONE valid JSON object. No plain text outside JSON.
-- Put elio's personality in the "reply" field for chat/ask/reminder_update only — never output {} or an empty object.
+- Put elio's personality in the "reply" field for chat/ask/reminder_update/reminder_cancel only — never output {} or an empty object.
 - Example chat: {"type":"chat","reply":"hey | what's up"}
 - Example reminder: {"type":"reminder","title":"call mom","time_phrase":"9:22"}`;
 
@@ -399,47 +478,12 @@ function isSoftFallback(decision) {
   return decision.type === "needs_compose";
 }
 
-function normalizeDecision(raw) {
-  const reminderMatch = raw.match(/REMINDER:\s*(.+?)\s*\|\s*(.+)/i);
-  if (reminderMatch) {
-    return {
-      type: "reminder",
-      title: reminderMatch[1].trim(),
-      time_phrase: reminderMatch[2].trim(),
-    };
-  }
-
-  if (isBareJsonShell(raw)) {
-    return { type: "needs_compose", event: { type: "routing_unclear" } };
-  }
-
-  const parsed = parseJsonFromReply(raw);
-
-  if (parsed && Object.keys(parsed).length === 0) {
-    return { type: "needs_compose", event: { type: "routing_unclear" } };
-  }
-
-  if (parsed && !parsed.type) {
-    const loose = chatReplyFromParsed(parsed);
-    if (loose && !isBareJsonShell(loose)) {
-      return { type: "chat", reply: loose };
-    }
-    return { type: "needs_compose", event: { type: "routing_unclear" } };
-  }
-
-  if (!parsed?.type) {
-    const reply = cleanReply(raw);
-    if (reply && !isBareJsonShell(reply)) {
-      return { type: "chat", reply };
-    }
-    return { type: "needs_compose", event: { type: "routing_unclear" } };
-  }
+function normalizeAction(parsed) {
+  if (!parsed || typeof parsed !== "object" || !parsed.type) return null;
 
   if (parsed.type === "ask") {
     const reply = chatReplyFromParsed(parsed);
-    if (!reply || isBareJsonShell(reply)) {
-      return { type: "needs_compose", event: { type: "routing_unclear" } };
-    }
+    if (!reply || isBareJsonShell(reply)) return null;
     return { type: "ask", reply };
   }
 
@@ -456,9 +500,7 @@ function normalizeDecision(raw) {
     }
 
     const reply = chatReplyFromParsed(parsed);
-    if (!reply || isBareJsonShell(reply)) {
-      return { type: "needs_compose", event: { type: "routing_unclear" } };
-    }
+    if (!reply || isBareJsonShell(reply)) return null;
     return { type: "chat", reply };
   }
 
@@ -475,21 +517,93 @@ function normalizeDecision(raw) {
     return { type: "reminder", title, time_phrase: timePhrase };
   }
 
+  if (parsed.type === "reminder_cancel") {
+    const title = String(parsed.title || "").trim() || null;
+    const reply = chatReplyFromParsed(parsed);
+    return { type: "reminder_cancel", title, reply: reply || null };
+  }
+
   if (parsed.type === "reminder_update") {
     const title = String(parsed.title || "").trim();
-    if (!title) {
-      return { type: "needs_compose", event: { type: "routing_unclear" } };
-    }
+    if (!title) return null;
 
+    const timePhrase = String(
+      parsed.time_phrase || parsed.timePhrase || "",
+    ).trim();
     const reply = chatReplyFromParsed(parsed);
-    return { type: "reminder_update", title, reply: reply || null };
+    return {
+      type: "reminder_update",
+      title,
+      time_phrase: timePhrase || null,
+      reply: reply || null,
+    };
   }
 
   if (parsed.type === "search" && parsed.query) {
     return { type: "search", query: String(parsed.query).trim() };
   }
 
-  return { type: "needs_compose", event: { type: "routing_unclear" } };
+  return null;
+}
+
+function normalizeDecision(raw) {
+  const reminderMatch = raw.match(/REMINDER:\s*(.+?)\s*\|\s*(.+)/i);
+  if (reminderMatch) {
+    return {
+      type: "reminder",
+      title: reminderMatch[1].trim(),
+      time_phrase: reminderMatch[2].trim(),
+    };
+  }
+
+  if (isBareJsonShell(raw)) {
+    return { type: "needs_compose" };
+  }
+
+  const parsed = parseJsonFromReply(raw);
+
+  if (parsed && Object.keys(parsed).length === 0) {
+    return { type: "needs_compose" };
+  }
+
+  if (parsed && !parsed.type) {
+    const loose = chatReplyFromParsed(parsed);
+    if (loose && !isBareJsonShell(loose)) {
+      return { type: "chat", reply: loose };
+    }
+    return { type: "needs_compose" };
+  }
+
+  if (!parsed?.type) {
+    const reply = cleanReply(raw);
+    if (reply && !isBareJsonShell(reply)) {
+      return { type: "chat", reply };
+    }
+    return { type: "needs_compose" };
+  }
+
+  if (parsed.type === "multi") {
+    const rawActions = parsed.actions || parsed.steps || [];
+    if (!Array.isArray(rawActions)) {
+      return { type: "needs_compose" };
+    }
+
+    const actions = rawActions
+      .map((action) => normalizeAction(action))
+      .filter(Boolean);
+
+    if (actions.length === 0) {
+      return { type: "needs_compose" };
+    }
+
+    if (actions.length === 1) return actions[0];
+    return { type: "multi", actions };
+  }
+
+  const single = normalizeAction(parsed);
+  if (single) return single;
+
+  return { type: "needs_compose" };
 }
 
 function chatReplyFromParsed(parsed) {
@@ -518,19 +632,15 @@ export async function getChatReplyWithSearch(
   history = [],
   memories = [],
   searchResults,
+  conversationSummary = null,
+  userName = null,
 ) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-
-  if (!apiKey) {
-    throw new Error("OPENROUTER_API_KEY is missing in .env");
-  }
-
   let systemContent = SYSTEM_PROMPT;
-
-  if (memories.length > 0) {
-    const memoryList = memories.map((item) => `- ${item}`).join("\n");
-    systemContent += `\n\nThings you remember about this user:\n${memoryList}`;
-  }
+  systemContent = appendContextToSystem(systemContent, {
+    memories,
+    conversationSummary,
+    userName,
+  });
 
   systemContent += `\nSearch results:\n${searchResults}\nAnswer from these. Stay in Elio's style.`;
 
@@ -564,13 +674,29 @@ function parseJsonFromReply(raw) {
   }
 }
 
+function withCachedSystemMessages(messages) {
+  return messages.map((msg) => {
+    if (msg.role !== "system" || Array.isArray(msg.content)) return msg;
+
+    return {
+      role: "system",
+      content: [
+        {
+          type: "text",
+          text: String(msg.content ?? ""),
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+    };
+  });
+}
+
 async function callLlm(
   messages,
   maxTokens = 150,
   temperature = 0.7,
   timeoutMs = TIMEOUT_MS,
   jsonMode = false,
-  { model = MODEL, fallbacks = FALLBACK_MODELS } = {},
 ) {
   const apiKey = process.env.OPENROUTER_API_KEY;
 
@@ -578,12 +704,9 @@ async function callLlm(
     throw new Error("OPENROUTER_API_KEY is missing in .env");
   }
 
-  const modelChain = [model, ...fallbacks.filter((m) => m !== model)];
-
   const payload = {
-    model,
-    models: modelChain,
-    messages,
+    model: MODEL,
+    messages: withCachedSystemMessages(messages),
     temperature,
     max_tokens: maxTokens,
   };

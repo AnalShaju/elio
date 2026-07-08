@@ -44,25 +44,54 @@ export function hasPendingReminder(chatId) {
   return pendingTime.has(String(chatId));
 }
 
-export function askForTimezone(chatId, title, rawTimePhrase) {
-  pendingTimezone.set(String(chatId), { title, rawTimePhrase, country: null });
-  return { type: "timezone_needed", title, timePhrase: rawTimePhrase };
+export function clearPendingReminderState(chatId) {
+  const id = String(chatId);
+  pendingTime.delete(id);
+  pendingTimezone.delete(id);
 }
 
-export function resumePendingTimezone(chatId, title, rawTimePhrase) {
+export function askForTimezone(chatId, title, rawTimePhrase, history = []) {
+  const phrase = resolveTimePhraseForPending(rawTimePhrase, history);
+  pendingTimezone.set(String(chatId), { title, rawTimePhrase: phrase, country: null });
+  return { type: "timezone_needed", title, timePhrase: phrase };
+}
+
+export function resumePendingTimezone(chatId, title, rawTimePhrase, history = []) {
   pendingTimezone.set(String(chatId), {
     title,
-    rawTimePhrase,
+    rawTimePhrase: resolveTimePhraseForPending(rawTimePhrase, history),
     country: null,
   });
 }
 
-function parseReminderFromUserText(text) {
-  const t = String(text || "").trim();
+// Common misspellings/shorthand for relative days so chrono and the reminder
+// detectors don't silently miss them (e.g. "Tommorow", "tmrw", "tonite").
+function fixDateTypos(phrase) {
+  return String(phrase || "")
+    .replace(/\bt[oa]?m+[oa]r+[oa]w\b/gi, "tomorrow")
+    .replace(/\btmrw?\b/gi, "tomorrow")
+    .replace(/\btonite\b/gi, "tonight");
+}
+
+function normalizeTimePhrase(phrase) {
+  let s = fixDateTypos(String(phrase || "").trim());
+
+  // People use ; , . instead of : (8;09, 8.09, 8,09).
+  s = s.replace(/(\d)\s*[,;.](\d)/g, "$1:$2");
+  s = s.replace(/(\d)\s*:\s*(\d)/g, "$1:$2");
+
+  // Single-digit minutes: 8:9 → 8:09, 12:5 → 12:05.
+  s = s.replace(/\b(\d{1,2}):(\d)(?!\d)/g, "$1:0$2");
+
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function parseReminderRequest(text) {
+  const t = fixDateTypos(String(text || "").trim());
   if (!t) return null;
 
   const hasTime =
-    /\b(at\s+)?\d{1,2}(:\d{2})?\s*(?:am|pm)?\b/i.test(t) ||
+    /\b(at\s+)?\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\s*(?:am|pm)?\b/i.test(t) ||
     /\b\d{1,2}(?:am|pm)\b/i.test(t) ||
     /\b(tomorrow|tonight|in\s+\d+\s+min)/i.test(t);
 
@@ -74,15 +103,12 @@ function parseReminderFromUserText(text) {
 
   const timeMatch =
     t.match(
-      /\b(at\s+)?(\d{1,2}(:\d{2})?\s*(?:am|pm)?|\d{1,2}(?:am|pm)|tomorrow(?:\s+(?:at\s+)?\d{1,2}(:\d{2})?)?|tonight|in\s+\d+\s+min(?:ute)?s?)\b/i,
-    ) || t.match(/\bat\s+(\d{1,2}(:\d{2})?)\b/i);
+      /\b(?:at\s+)?(\d{1,2}[:;,.\u00B7]\d{1,2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm)|tomorrow(?:\s+(?:at\s+)?\d{1,2}(?:[:;,.\u00B7]\d{1,2})?)?|tonight|in\s+\d+\s+min(?:ute)?s?)\b/i,
+    ) || t.match(/\bat\s+(\d{1,2}(?:[:;,.\u00B7]\d{1,2})?)\b/i);
 
   if (!timeMatch) return null;
 
-  let timePhrase = timeMatch[0].trim();
-  if (/^at\s+/i.test(timePhrase)) {
-    timePhrase = timePhrase.replace(/^at\s+/i, "").trim();
-  }
+  let timePhrase = normalizeTimePhrase(timeMatch[1] || timeMatch[0]);
 
   let title = "reminder";
   const toMatch = t.match(/\bto\s+(.+)$/i);
@@ -93,18 +119,17 @@ function parseReminderFromUserText(text) {
     if (callMatch) title = `${callMatch[1]} ${callMatch[2]}`.trim();
   }
 
-  title = title.replace(/\s+at\s+\d.*$/i, "").trim() || "reminder";
+  title =
+    title.replace(/\s+at\s+\d[\d:;.,\u00B7]*.*$/i, "").trim() || "reminder";
 
   return { title, timePhrase };
 }
 
-export function parseReminderRequest(text) {
-  return parseReminderFromUserText(text);
-}
+export { parseReminderRequest };
 
 function enrichTimePhrase(timePhrase, history) {
   if (
-    /\b(tomorrow|tonight|today|\dam\b|\bpm\b|morning|evening|noon)\b/i.test(
+    /\b(today|tomorrow|tonight|\dam\b|\bpm\b|morning|evening|noon)\b/i.test(
       timePhrase,
     )
   ) {
@@ -113,27 +138,95 @@ function enrichTimePhrase(timePhrase, history) {
 
   for (let i = history.length - 1; i >= 0; i--) {
     const msg = history[i];
-    if (msg.role !== "assistant") continue;
+    if (msg.role !== "user") continue;
     const text = msg.content;
+    if (/\btoday\b/i.test(text)) return `${timePhrase} today`;
     if (/\btomorrow\b/i.test(text)) return `${timePhrase} tomorrow`;
     if (/\btonight\b/i.test(text)) return `${timePhrase} tonight`;
-    if (/\bthis morning\b/i.test(text)) return `${timePhrase} morning`;
-    break;
   }
 
   return timePhrase;
+}
+
+export function findTimePhraseInHistory(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "user") continue;
+
+    const normalized = normalizeTimePhrase(String(msg.content || "").trim());
+    if (!normalized) continue;
+
+    const hasDate = /\b(today|tomorrow|tonight)\b/i.test(normalized);
+    const hasClock =
+      /\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\s*(?:am|pm)\b/i.test(normalized) ||
+      /\b\d{1,2}(?:am|pm)\b/i.test(normalized);
+
+    if (hasDate && hasClock) return normalized;
+    if (/\b(today|tomorrow|tonight)\s+\d/i.test(normalized)) return normalized;
+  }
+
+  return null;
+}
+
+function resolveTimePhraseForPending(rawTimePhrase, history) {
+  let phrase = normalizeTimePhrase(rawTimePhrase);
+
+  if (!/\b(today|tomorrow|tonight)\b/i.test(phrase)) {
+    const fromHistory = findTimePhraseInHistory(history);
+    if (fromHistory) {
+      phrase = fromHistory;
+    } else {
+      phrase = enrichTimePhrase(phrase, history);
+    }
+  }
+
+  return phrase;
+}
+
+function findReminderTitleInHistory(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "user") continue;
+
+    const parsed = parseReminderRequest(msg.content);
+    if (parsed?.title) return parsed.title;
+
+    const toMatch = String(msg.content || "").match(
+      /\bremind(?:\s+me)?\s+to\s+(.+)$/i,
+    );
+    if (toMatch) {
+      return toMatch[1]
+        .replace(/\s+(at|on|by)\s+.+$/i, "")
+        .trim();
+    }
+  }
+
+  return null;
 }
 
 export function findReminderInHistory(history) {
   for (let i = history.length - 1; i >= 0; i--) {
     const msg = history[i];
     if (msg.role !== "user") continue;
-    const parsed = parseReminderFromUserText(msg.content);
+
+    const slice = history.slice(0, i + 1);
+    const parsed = parseReminderRequest(msg.content);
     if (parsed) {
       return {
         ...parsed,
-        timePhrase: enrichTimePhrase(parsed.timePhrase, history.slice(i)),
+        timePhrase: resolveTimePhraseForPending(
+          parsed.timePhrase,
+          slice,
+        ),
       };
+    }
+
+    const timePhrase = findTimePhraseInHistory(slice);
+    if (timePhrase) {
+      const title = findReminderTitleInHistory(history.slice(0, i));
+      if (title) {
+        return { title, timePhrase };
+      }
     }
   }
   return null;
@@ -152,6 +245,9 @@ export function assistantAskedForTimezone(history) {
   for (let i = history.length - 1; i >= 0; i--) {
     const msg = history[i];
     if (msg.role !== "assistant") continue;
+    if (/\b(weather|forecast|temperature|rain|news|score)\b/i.test(msg.content)) {
+      return false;
+    }
     return /\b(city|timezone|where are you|what country|where you're based|get the time right|where are you based)\b/i.test(
       msg.content,
     );
@@ -160,8 +256,12 @@ export function assistantAskedForTimezone(history) {
 }
 
 export function replyAsksForTimezone(reply) {
+  const text = String(reply || "");
+  if (/\b(weather|forecast|temperature|rain|news|score)\b/i.test(text)) {
+    return false;
+  }
   return /\b(city|timezone|where are you|what country|where you're based|get the time right|where are you based)\b/i.test(
-    String(reply || ""),
+    text,
   );
 }
 
@@ -367,52 +467,85 @@ function formatReminderTime(isoUtc, timezone) {
 
 export { formatReminderTime };
 
-function parseTimePhrase(rawTimePhrase, timezone) {
+// Words that imply a specific time-of-day even though chrono marks the hour
+// as "not certain" (e.g. "tonight" -> 22:00, "morning" -> 6:00). These count
+// as the user having given a time.
+const TIME_OF_DAY_WORDS =
+  /\b(morning|afternoon|evening|night|noon|midnight|tonight)\b/i;
+
+// Parses a phrase into { hasExplicitTime, remindAt }, or null if unparseable.
+// hasExplicitTime is false when the user gave a day but no time ("tomorrow",
+// "friday") — the caller treats that as incomplete input and asks for a time
+// rather than assuming one. remindAt is only computed when a time is present.
+function analyzeTimePhrase(rawTimePhrase, timezone) {
+  const phrase = normalizeTimePhrase(rawTimePhrase);
+
+  // Timezone handling: chrono resolves relative words ("tomorrow", "friday")
+  // against a reference "now". toZonedTime shifts the current instant so its
+  // wall-clock fields match the user's stored timezone, so chrono computes
+  // "tomorrow" from the USER'S local calendar day — not server/UTC time.
+  // We then rebuild the chosen local date/time and fromZonedTime converts it
+  // back to the correct UTC instant. Do NOT pass a plain new Date() here or a
+  // late-night user (e.g. IST/UTC+5:30) could get the wrong calendar day.
   const nowInTz = toZonedTime(new Date(), timezone);
-  const results = chrono.parse(rawTimePhrase, nowInTz, { forwardDate: true });
+  const results = chrono.parse(phrase, nowInTz, { forwardDate: true });
 
   if (!results.length) return null;
 
   const start = results[0].start;
+
+  // chrono back-fills hour/minute with the CURRENT time when the user gives no
+  // clock. A time only counts as real when it's a certain clock value ("5pm")
+  // or a time-of-day word ("tonight", "morning"); otherwise the reminder is
+  // incomplete and we ask the user instead of guessing.
+  const hasExplicitTime =
+    start.isCertain("hour") || TIME_OF_DAY_WORDS.test(phrase);
+  if (!hasExplicitTime) {
+    return { hasExplicitTime: false, remindAt: null };
+  }
+
   const year = start.get("year") ?? nowInTz.getFullYear();
   const month = start.get("month") ?? nowInTz.getMonth() + 1;
   const day = start.get("day") ?? nowInTz.getDate();
-  const hour = start.get("hour") ?? 0;
+  const hour = start.get("hour");
   const minute = start.get("minute") ?? 0;
 
   const localIso = `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00`;
-  return fromZonedTime(localIso, timezone);
-}
-
-function normalizeTimePhrase(phrase) {
-  return String(phrase || "")
-    .trim()
-    .replace(/(\d)\s*:\s*(\d)/g, "$1:$2")
-    .replace(/\s+/g, " ");
+  return { hasExplicitTime: true, remindAt: fromZonedTime(localIso, timezone) };
 }
 
 function extractClock(phrase) {
-  const withMinutesMeridiem = phrase.match(/\b(\d{1,2}):(\d{2})\s*(am|pm)\b/i);
+  const normalized = normalizeTimePhrase(phrase);
+
+  const withMinutesMeridiem = normalized.match(
+    /\b(\d{1,2})[:;,.\u00B7](\d{1,2})\s*(am|pm)\b/i,
+  );
   if (withMinutesMeridiem) {
-    return { hour: withMinutesMeridiem[1], minute: withMinutesMeridiem[2] };
+    return {
+      hour: withMinutesMeridiem[1],
+      minute: String(withMinutesMeridiem[2]).padStart(2, "0"),
+    };
   }
 
-  const withMinutes = phrase.match(/\b(\d{1,2}):(\d{2})\b/);
+  const withMinutes = normalized.match(/\b(\d{1,2})[:;,.\u00B7](\d{1,2})\b/);
   if (withMinutes) {
-    return { hour: withMinutes[1], minute: withMinutes[2] };
+    return {
+      hour: withMinutes[1],
+      minute: String(withMinutes[2]).padStart(2, "0"),
+    };
   }
 
-  const gluedMeridiem = phrase.match(/\b(\d{1,2})(am|pm)\b/i);
+  const gluedMeridiem = normalized.match(/\b(\d{1,2})(am|pm)\b/i);
   if (gluedMeridiem) {
     return { hour: gluedMeridiem[1], minute: "00" };
   }
 
-  const withMeridiem = phrase.match(/\b(\d{1,2})\s*(am|pm)\b/i);
+  const withMeridiem = normalized.match(/\b(\d{1,2})\s*(am|pm)\b/i);
   if (withMeridiem) {
     return { hour: withMeridiem[1], minute: "00" };
   }
 
-  const hourOnly = phrase.match(/\b(\d{1,2})\b/);
+  const hourOnly = normalized.match(/\b(\d{1,2})\b/);
   if (hourOnly) {
     return { hour: hourOnly[1], minute: "00" };
   }
@@ -430,7 +563,7 @@ function parseMeridiem(text) {
 function extractDateWords(phrase) {
   return phrase
     .replace(/\bat\b/gi, "")
-    .replace(/\b\d{1,2}(:\d{2})?\s*(am|pm)?\b/gi, "")
+    .replace(/\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\s*(?:am|pm)?\b/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -469,8 +602,8 @@ function buildDisambiguatedPhrase(rawTimePhrase, userReply) {
 }
 
 function ambiguousTimeEvent(rawTimePhrase) {
-  const timeMatch = rawTimePhrase.match(/\d{1,2}(:\d{2})?/);
-  const timeStr = timeMatch ? timeMatch[0] : rawTimePhrase.trim();
+  const clock = extractClock(rawTimePhrase);
+  const timeStr = clock ? `${clock.hour}:${clock.minute}` : normalizeTimePhrase(rawTimePhrase);
   return { type: "reminder_time_ambiguous", timeStr };
 }
 
@@ -485,7 +618,7 @@ function isBareClockTime(phrase) {
     return false;
   }
 
-  return /\d{1,2}(:\d{2})?/.test(phrase);
+  return /\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\b/.test(normalizeTimePhrase(phrase));
 }
 
 function resolveReminderTime(rawTimePhrase, timezone) {
@@ -499,8 +632,16 @@ function resolveReminderTime(rawTimePhrase, timezone) {
     };
   }
 
-  const remindAt = parseTimePhrase(phrase, timezone);
-  if (!remindAt) return { status: "invalid" };
+  const parsed = analyzeTimePhrase(phrase, timezone);
+  if (!parsed) return { status: "invalid" };
+
+  // Day given but no time — treat as incomplete input and ask the user for a
+  // time, mirroring the missing-timezone flow. Never default to now/9am here.
+  if (!parsed.hasExplicitTime) {
+    return { status: "time_needed" };
+  }
+
+  const remindAt = parsed.remindAt;
   // Allow ~30s grace while the message is being processed
   if (remindAt.getTime() < Date.now() - 30_000) {
     return { status: "past" };
@@ -509,12 +650,74 @@ function resolveReminderTime(rawTimePhrase, timezone) {
   return { status: "ok", remind_at: remindAt.toISOString() };
 }
 
+export function resolveReminderAt(rawTimePhrase, timezone) {
+  const result = resolveReminderTime(normalizeTimePhrase(rawTimePhrase), timezone);
+  if (result.status !== "ok") return null;
+  return result.remind_at;
+}
+
+function clockPhraseFromRemindAt(isoUtc, timezone) {
+  const local = toZonedTime(new Date(isoUtc), timezone);
+  let hour = local.getHours();
+  const minute = local.getMinutes();
+  const meridiem = hour >= 12 ? "pm" : "am";
+  hour %= 12;
+  if (hour === 0) hour = 12;
+  const minutePart = minute ? `:${String(minute).padStart(2, "0")}` : "";
+  return `${hour}${minutePart} ${meridiem}`;
+}
+
+export function inferTimeCorrectionPhrase(
+  userMessage,
+  history,
+  lastRemindAt,
+  timezone,
+) {
+  const msg = String(userMessage || "").trim();
+  const lower = msg.toLowerCase();
+
+  const isCorrection =
+    /\b(not|actually|instead|change|meant|wrong|wait|correction|my bad)\b/i.test(
+      lower,
+    ) || /\b(today|tomorrow|tonight)\b/i.test(msg);
+
+  if (!isCorrection) return null;
+
+  const historyWithCurrent = [...history, { role: "user", content: msg }];
+  const fromHistory = findTimePhraseInHistory(historyWithCurrent);
+  if (fromHistory) return fromHistory;
+
+  const rejectsTomorrow = /\bnot\s+tomorrow\b/i.test(lower);
+  const wantsToday = /\btoday\b/i.test(lower) || rejectsTomorrow;
+  const wantsTomorrow = /\btomorrow\b/i.test(lower) && !rejectsTomorrow;
+
+  if (!wantsToday && !wantsTomorrow) return null;
+
+  const msgClock = extractClock(msg);
+  const clock = msgClock
+    ? `${msgClock.hour}:${msgClock.minute} ${parseMeridiem(msg) || "pm"}`
+    : clockPhraseFromRemindAt(lastRemindAt, timezone);
+
+  const dateWord = wantsToday ? "today" : "tomorrow";
+  return `${dateWord} ${clock}`;
+}
+
 export function startReminder(chatId, title, rawTimePhrase, timezone) {
-  const result = resolveReminderTime(rawTimePhrase, timezone);
+  const phrase = normalizeTimePhrase(rawTimePhrase);
+  const result = resolveReminderTime(phrase, timezone);
 
   if (result.status === "ambiguous") {
-    pendingTime.set(String(chatId), { title, rawTimePhrase });
+    pendingTime.set(String(chatId), { title, rawTimePhrase: phrase });
     return { event: result.event };
+  }
+
+  // Day known but no time: store the incomplete reminder (same pendingTime map
+  // used for morning/night disambiguation) and ask for a time — mirrors how
+  // askForTimezone stashes the reminder and asks for a city. The stored
+  // rawTimePhrase keeps the day, so the user's reply only needs to add a time.
+  if (result.status === "time_needed") {
+    pendingTime.set(String(chatId), { title, rawTimePhrase: phrase });
+    return { event: { type: "reminder_time_needed", title } };
   }
 
   if (result.status === "past") {
@@ -553,6 +756,12 @@ export function continuePendingReminder(chatId, userReply, timezone) {
 
   if (result.status === "ambiguous") {
     return { event: result.event };
+  }
+
+  // Reply still had no usable time — keep the pending reminder and ask again,
+  // just like the timezone flow re-asks when the city can't be resolved.
+  if (result.status === "time_needed") {
+    return { event: { type: "reminder_time_needed", title: entry.title } };
   }
 
   if (result.status === "past") {

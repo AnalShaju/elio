@@ -5,17 +5,21 @@ dotenv.config();
 
 let client = null;
 
+function getMem0ApiKey() {
+  return (
+    process.env.MEM0_API_KEY ||
+    process.env.MEM0_TEST_API_KEY ||
+    process.env.MEM0_Test_API_KEY
+  );
+}
+
 function getClient() {
-  const apiKey = process.env.MEM0_API_KEY;
+  const apiKey = getMem0ApiKey();
   if (!apiKey) return null;
   if (!client) {
     client = new MemoryClient({ apiKey });
   }
   return client;
-}
-
-export function isMemoryEnabled() {
-  return Boolean(process.env.MEM0_API_KEY);
 }
 
 // Send a full turn to Mem0. Mem0 decides what is worth remembering.
