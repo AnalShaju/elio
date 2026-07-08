@@ -60,6 +60,19 @@ export async function ensureUser(chatId, name, username) {
   return false;
 }
 
+export async function getUserLastSeen(chatId) {
+  const id = String(chatId);
+
+  const { data, error } = await supabase
+    .from("users")
+    .select("last_seen")
+    .eq("chat_id", id)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data?.last_seen || null;
+}
+
 function isRealTimezone(tz) {
   if (!tz) return false;
   if (tz === "UTC" || tz === "Etc/UTC") return false;

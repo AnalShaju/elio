@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { track } from "./lib/posthog.js";
 
 dotenv.config();
 
@@ -23,9 +24,9 @@ const PLAIN_TEXT_SUFFIX =
 
 const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 
-async function llmReply(messages, maxTokens = 250) {
+async function llmReply(messages, maxTokens = 250, trackingId = null) {
   for (const temp of [0.7, 0.4]) {
-    const raw = await callLlm(messages, maxTokens, temp);
+    const raw = await callLlm(messages, maxTokens, temp, TIMEOUT_MS, false, trackingId);
     const reply = cleanReply(raw);
     if (isUsableReply(reply)) return reply;
   }
@@ -166,7 +167,11 @@ function appendContextToSystem(
   return content;
 }
 
-export async function summarizeConversation(existingSummary, messages) {
+export async function summarizeConversation(
+  existingSummary,
+  messages,
+  trackingId = null,
+) {
   if (!messages?.length) return existingSummary?.trim() || null;
 
   const lines = messages
@@ -187,6 +192,7 @@ ${lines}`;
     0.2,
     TIMEOUT_MS,
     false,
+    trackingId,
   );
 
   const summary = cleanReply(raw);
@@ -199,6 +205,7 @@ export async function getChatReply(
   memories = [],
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   const systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
     memories,
@@ -212,7 +219,7 @@ export async function getChatReply(
     { role: "user", content: userMessage },
   ];
 
-  return llmReply(messages, 250);
+  return llmReply(messages, 250, trackingId);
 }
 
 function describeEvent(event) {
@@ -301,6 +308,7 @@ export async function composeReply(
   memories = [],
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   let systemContent = `${SYSTEM_PROMPT}${PLAIN_TEXT_SUFFIX}\n\nSituation — write a natural reply for this (word it fresh each time, stay in character):\n${describeEvent(event)}`;
   systemContent = appendContextToSystem(systemContent, {
@@ -323,7 +331,7 @@ export async function composeReply(
     });
   }
 
-  return llmReply(messages, 250);
+  return llmReply(messages, 250, trackingId);
 }
 
 export async function decideMessage(
@@ -332,6 +340,7 @@ export async function decideMessage(
   memories = [],
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   let systemContent = buildRoutingPrompt();
   systemContent = appendContextToSystem(systemContent, {
@@ -346,16 +355,23 @@ export async function decideMessage(
     { role: "user", content: userMessage },
   ];
 
-  let raw = await callLlm(messages, 600, 0.3, TIMEOUT_MS, true);
+  let raw = await callLlm(messages, 600, 0.3, TIMEOUT_MS, true, trackingId);
   let decision = normalizeDecision(raw);
 
   if (isSoftFallback(decision)) {
-    raw = await callLlm(messages, 600, 0.2, TIMEOUT_MS, true);
+    raw = await callLlm(messages, 600, 0.2, TIMEOUT_MS, true, trackingId);
     decision = normalizeDecision(raw);
   }
 
   if (decision.type === "needs_compose") {
-    return chatDecision(userMessage, history, memories, conversationSummary, userName);
+    return chatDecision(
+      userMessage,
+      history,
+      memories,
+      conversationSummary,
+      userName,
+      trackingId,
+    );
   }
 
   if (decision.type === "multi") {
@@ -366,7 +382,14 @@ export async function decideMessage(
     decision.type === "reminder" &&
     (decision.invalid || !hasSpecificTimePhrase(decision.time_phrase))
   ) {
-    return chatDecision(userMessage, history, memories, conversationSummary, userName);
+    return chatDecision(
+      userMessage,
+      history,
+      memories,
+      conversationSummary,
+      userName,
+      trackingId,
+    );
   }
 
   return decision;
@@ -407,6 +430,7 @@ async function chatDecision(
   memories,
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   return {
     type: "chat",
@@ -416,6 +440,7 @@ async function chatDecision(
       memories,
       conversationSummary,
       userName,
+      trackingId,
     ),
   };
 }
@@ -634,6 +659,7 @@ export async function getChatReplyWithSearch(
   searchResults,
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   let systemContent = SYSTEM_PROMPT;
   systemContent = appendContextToSystem(systemContent, {
@@ -650,7 +676,7 @@ export async function getChatReplyWithSearch(
     { role: "user", content: userMessage },
   ];
 
-  return llmReply(messages, 250);
+  return llmReply(messages, 250, trackingId);
 }
 
 function parseJsonFromReply(raw) {
@@ -697,6 +723,7 @@ async function callLlm(
   temperature = 0.7,
   timeoutMs = TIMEOUT_MS,
   jsonMode = false,
+  trackingId = null,
 ) {
   const apiKey = process.env.OPENROUTER_API_KEY;
 
@@ -742,6 +769,23 @@ async function callLlm(
     if (response.ok) {
       const data = await response.json();
       const message = data.choices?.[0]?.message;
+      const usage = data.usage || {};
+      const cacheRead =
+        usage.cache_read_input_tokens ??
+        usage.prompt_tokens_details?.cached_tokens ??
+        0;
+      const cacheWrite = usage.cache_creation_input_tokens ?? 0;
+
+      if (trackingId) {
+        track("llm_call", trackingId, {
+          cached: cacheRead > 0,
+          cache_read_tokens: cacheRead,
+          cache_write_tokens: cacheWrite,
+          prompt_tokens: usage.prompt_tokens ?? null,
+          completion_tokens: usage.completion_tokens ?? null,
+        });
+      }
+
       return message?.content || "";
     }
 

@@ -1,5 +1,6 @@
 import { MemoryClient } from "mem0ai";
 import dotenv from "dotenv";
+import { track } from "./lib/posthog.js";
 
 dotenv.config();
 
@@ -34,6 +35,8 @@ export async function saveConversation(chatId, userMessage, assistantReply) {
     ],
     { userId: String(chatId) },
   );
+
+  if (result) track("memory_saved", chatId);
 
   return result;
 }

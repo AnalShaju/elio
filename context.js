@@ -39,7 +39,7 @@ export async function maybeRollConversationSummary(chatId) {
   if (batch.length === 0) return;
 
   try {
-    const summary = await summarizeConversation(existingSummary, batch);
+    const summary = await summarizeConversation(existingSummary, batch, chatId);
     if (!summary) return;
 
     const newSummarizedCount = total - SHORT_TERM_LIMIT;

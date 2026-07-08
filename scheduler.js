@@ -5,6 +5,7 @@ import cityTimezones from "city-timezones";
 import { fromZonedTime, toZonedTime } from "date-fns-tz";
 import { claimReminder, getRecentMessages, releaseReminder, supabase } from "./supabase.js";
 import { composeReply, splitIntoBubbles } from "./llm.js";
+import { track } from "./lib/posthog.js";
 
 dotenv.config();
 
@@ -53,6 +54,7 @@ export function clearPendingReminderState(chatId) {
 export function askForTimezone(chatId, title, rawTimePhrase, history = []) {
   const phrase = resolveTimePhraseForPending(rawTimePhrase, history);
   pendingTimezone.set(String(chatId), { title, rawTimePhrase: phrase, country: null });
+  track("timezone_asked", chatId);
   return { type: "timezone_needed", title, timePhrase: phrase };
 }
 
@@ -796,6 +798,9 @@ async function sendDueReminder(reminder) {
       "",
       history,
       [],
+      null,
+      null,
+      claimed.chat_id,
     );
 
     const bubbles = splitIntoBubbles(text);
@@ -814,6 +819,7 @@ async function sendDueReminder(reminder) {
     }
 
     console.log("Reminder sent:", claimed.title);
+    track("reminder_delivered", claimed.chat_id, { title: claimed.title });
   } catch (err) {
     await releaseReminder(claimed.id);
     throw err;

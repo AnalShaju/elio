@@ -93,6 +93,7 @@ export async function replyWithSearch(
   query,
   conversationSummary = null,
   userName = null,
+  trackingId = null,
 ) {
   const searchResults = await searchWeb(query);
   return getChatReplyWithSearch(
@@ -102,5 +103,6 @@ export async function replyWithSearch(
     searchResults,
     conversationSummary,
     userName,
+    trackingId,
   );
 }
