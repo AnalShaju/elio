@@ -274,6 +274,8 @@ function describeEvent(event) {
       return "They asked to cancel a reminder but you don't have a matching active one. Tell them naturally — nothing to cancel.";
     case "reminder_cancel_ambiguous":
       return `They want to cancel a reminder but have several active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Ask which one to cancel — do NOT guess or cancel any.`;
+    case "reminder_cancel_failed":
+      return "They asked to cancel a reminder but something went wrong on your end and it did NOT get cancelled. Tell them honestly it didn't work and to try again in a moment. Do NOT say it's cancelled.";
     case "reminder_parse_failed":
       return "You couldn't figure out their reminder request. Ask them to say it again.";
     case "reminder_fire":

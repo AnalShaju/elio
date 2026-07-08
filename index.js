@@ -1,7 +1,7 @@
 import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
-import { track } from "./lib/posthog.js";
+import { track, shutdownAnalytics } from "./lib/posthog.js";
 import {
   composeReply,
   decideMessage,
@@ -68,7 +68,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-const DEBOUNCE_MS = 3000;
+const DEBOUNCE_MS = 2000;
 const RETURN_GAP_MS = 3 * 24 * 60 * 60 * 1000; // 3 days quiet → counts as "came back"
 
 const messageBuffers = new Map();
@@ -391,9 +391,27 @@ async function cancelPendingReminder(
   // Cancel every target and confirm from what the DB actually flipped, so the
   // reply can never claim a cancellation that didn't persist.
   const cancelled = [];
-  for (const target of targets) {
-    const row = await cancelReminderById(target.id);
-    if (row) cancelled.push(row);
+  try {
+    for (const target of targets) {
+      const row = await cancelReminderById(target.id);
+      if (row) cancelled.push(row);
+    }
+  } catch (err) {
+    // DB write failed — never tell the user it's cancelled when it isn't.
+    console.error("Reminder cancel DB error:", err.message);
+    track("error_occurred", chatId, {
+      where: "reminder_cancel",
+      message: err.message,
+    });
+    return composeReply(
+      { type: "reminder_cancel_failed" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+    );
   }
 
   if (cancelled.length === 0) {
@@ -609,6 +627,22 @@ async function fulfillRoutedDecision(
       conversationSummary,
       userName,
       chatId,
+    );
+  }
+
+  if (decision.type === "reminder_cancel") {
+    // Route cancels through the DB-verified path so the confirmation only ever
+    // reflects rows that were actually marked completed (fixes multi-intent
+    // cancels that previously returned the LLM reply without touching the DB).
+    return cancelPendingReminder(
+      chatId,
+      userMessage,
+      previousHistory,
+      memories,
+      decision.reply,
+      decision.title,
+      conversationSummary,
+      userName,
     );
   }
 
@@ -1218,3 +1252,13 @@ server.on("error", (err) => {
   }
   process.exit(1);
 });
+
+// Flush pending analytics before the process exits (e.g. Ctrl+C) so events
+// aren't lost when the bot restarts.
+async function gracefulShutdown() {
+  await shutdownAnalytics();
+  process.exit(0);
+}
+
+process.once("SIGINT", gracefulShutdown);
+process.once("SIGTERM", gracefulShutdown);
