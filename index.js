@@ -2,6 +2,7 @@ import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
 import { track, shutdownAnalytics } from "./lib/posthog.js";
+import { getCurrentCity, setCurrentCity } from "./lib/session.js";
 import {
   composeReply,
   decideMessage,
@@ -148,6 +149,23 @@ function filterNameMemories(memories, userName) {
   });
 }
 
+// The city the user just confirmed in this conversation outranks stored
+// location memories. Drop any Mem0 fact that reads like a location claim but
+// doesn't mention the current city — otherwise it can leak into "here"/"my
+// city" answers (e.g. a stale "user lives in pune" overriding a fresh
+// bangalore).
+function filterCityMemories(memories, currentCity) {
+  if (!currentCity) return memories;
+  const cityLower = currentCity.toLowerCase();
+  const locationPhrase =
+    /\b(lives?\s+in|from|based\s+in|located\s+in|resides?\s+in|city\s+is|hometown|home\s+is)\b/;
+  return memories.filter((item) => {
+    const s = String(item).toLowerCase();
+    if (!locationPhrase.test(s)) return true;
+    return s.includes(cityLower);
+  });
+}
+
 async function resolveAndMaybeSaveUserName(
   chatId,
   userMessage,
@@ -251,11 +269,25 @@ function coerceReminderDecision(decision, userMessage) {
   };
 }
 
+// Returns true only if the DB insert actually succeeded. Callers use the
+// return value to decide whether to keep the "reminder_saved" event or
+// switch to "reminder_save_failed" — so the bot never says "all set" for a
+// reminder that isn't really in the database.
 async function persistReminderIfReady(chatId, result) {
-  if (!result?.remind_at) return;
-  await saveReminder(chatId, result.title, result.remind_at);
-  console.log("Reminder saved:", result.title, "at", result.remind_at);
-  track("reminder_set", chatId, { title: result.title });
+  if (!result?.remind_at) return false;
+  try {
+    await saveReminder(chatId, result.title, result.remind_at);
+    console.log("Reminder saved:", result.title, "at", result.remind_at);
+    track("reminder_set", chatId, { title: result.title });
+    return true;
+  } catch (err) {
+    console.error("Reminder save failed:", err.message);
+    track("error_occurred", chatId, {
+      where: "reminder_save",
+      message: err.message,
+    });
+    return false;
+  }
 }
 
 function formatPendingItems(pending, timezone) {
@@ -515,7 +547,8 @@ async function fulfillReminderDecision(
   );
 
   if (result.remind_at) {
-    await persistReminderIfReady(chatId, result);
+    const ok = await persistReminderIfReady(chatId, result);
+    if (!ok) result.event = { type: "reminder_save_failed" };
   }
 
   return composeReply(
@@ -824,12 +857,13 @@ async function sendSequence(ctx, messages) {
 }
 
 async function fetchMemories(chatId, query, userName = null) {
+  const currentCity = getCurrentCity(chatId);
   try {
     const raw = await retrieveMemory(chatId, query);
-    return filterNameMemories(raw, userName);
+    return filterCityMemories(filterNameMemories(raw, userName), currentCity);
   } catch (err) {
     console.error("Mem0 retrieve error:", err.message);
-    return filterNameMemories([], userName);
+    return filterCityMemories(filterNameMemories([], userName), currentCity);
   }
 }
 
@@ -948,6 +982,9 @@ async function handleUserMessage(ctx, userMessage) {
   ) {
     const original = findSearchRequestInHistory(previousHistory);
     const query = buildSearchQuery(userMessage, original || userMessage);
+    // Remember the city the user just gave so later "here"/"my city" queries
+    // in the same conversation stay on this city, not a stale memory.
+    setCurrentCity(chatId, userMessage);
     console.log("Search recovered from place follow-up:", query);
 
     reply = await runSearchReply(
@@ -1013,7 +1050,8 @@ async function handleUserMessage(ctx, userMessage) {
       }
 
       if (result?.remind_at) {
-        await persistReminderIfReady(chatId, result);
+        const ok = await persistReminderIfReady(chatId, result);
+        if (!ok) result.event = { type: "reminder_save_failed" };
       }
 
       reply = await composeReply(
@@ -1030,7 +1068,8 @@ async function handleUserMessage(ctx, userMessage) {
       const result = continuePendingReminder(chatId, userMessage, timezone);
 
       if (result?.remind_at) {
-        await persistReminderIfReady(chatId, result);
+        const ok = await persistReminderIfReady(chatId, result);
+        if (!ok) result.event = { type: "reminder_save_failed" };
       }
 
       reply = await composeReply(

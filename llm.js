@@ -3,6 +3,7 @@ import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { track } from "./lib/posthog.js";
+import { getCurrentCity } from "./lib/session.js";
 
 dotenv.config();
 
@@ -147,12 +148,24 @@ function cleanReply(raw) {
 
 function appendContextToSystem(
   systemContent,
-  { memories = [], conversationSummary = null, userName = null } = {},
+  {
+    memories = [],
+    conversationSummary = null,
+    userName = null,
+    currentCity = null,
+  } = {},
 ) {
   let content = systemContent;
 
   if (userName) {
     content += `\n\nThe user's name is ${userName}. You already know this — use it confidently when relevant. Never say you don't know their name or ask what they're called.`;
+  }
+
+  // Current-conversation city always outranks stored memory. If the user just
+  // confirmed "bangalore" here, "here"/"my city" means bangalore — never a
+  // city that a stale memory happens to mention.
+  if (currentCity) {
+    content += `\n\nThe user's current city (just confirmed in THIS conversation) is ${currentCity}. When they say "here", "my city", "my area", or "this weekend" without another location, they mean ${currentCity}. Always prefer this over any city that appears in stored memories or older messages.`;
   }
 
   if (conversationSummary) {
@@ -211,6 +224,7 @@ export async function getChatReply(
     memories,
     conversationSummary,
     userName,
+    currentCity: getCurrentCity(trackingId),
   });
 
   const messages = [
@@ -266,6 +280,8 @@ function describeEvent(event) {
       return "You still aren't sure if they meant morning or night. Ask again simply.";
     case "reminder_saved":
       return `You set a reminder: "${event.title}" at ${event.when}. Confirm naturally — include the exact time from "${event.when}" so they can verify. Do not change the date.`;
+    case "reminder_save_failed":
+      return "The reminder did NOT get saved — something went wrong on your end. Tell them honestly it didn't work and to try again in a moment. Do NOT say 'all set' or 'i'll ping you'.";
     case "reminder_cancelled":
       return `You cancelled their reminder: "${event.title}". Confirm it's gone — brief and natural. Do NOT set a new reminder.`;
     case "reminder_cancelled_multi":
@@ -317,6 +333,7 @@ export async function composeReply(
     memories,
     conversationSummary,
     userName,
+    currentCity: getCurrentCity(trackingId),
   });
 
   const messages = [
@@ -349,6 +366,7 @@ export async function decideMessage(
     memories,
     conversationSummary,
     userName,
+    currentCity: getCurrentCity(trackingId),
   });
 
   const messages = [
@@ -463,6 +481,12 @@ search → {"type":"search","query":"..."} (live info only: weather, news, score
 Weather/live info WITHOUT a city or place → chat, ask which city naturally. Do NOT use search until you have a location.
 Weather WITH a place → search, e.g. {"type":"search","query":"weather tomorrow Bangalore"}
 If user already asked weather and you asked which city, their next message with just a place name is handled by the backend — you don't need to search-route that reply.
+
+Location priority for "here" / "my city" / "my area" / vague location words in searches:
+1. FIRST use the "current city (just confirmed in THIS conversation)" fact above, if present. Always use that exact city name in the search query.
+2. If that fact is not present, use the most recent city the user mentioned in the RECENT conversation history (not the compressed summary, not stored memories).
+3. If both are absent, chat-route and ask which city — never guess from stored memories.
+Stored memories or the compressed summary about a city are ONLY a fallback when the current conversation says nothing about location. A city in stored memory that CONFLICTS with the current-city fact must be ignored.
 
 Scheduled ping detection — use reminder type for ANY phrasing where the user wants a ping at a specific time. Examples (all → reminder, NOT chat):
 - "remind me at 9:22 to call mom"
@@ -668,6 +692,7 @@ export async function getChatReplyWithSearch(
     memories,
     conversationSummary,
     userName,
+    currentCity: getCurrentCity(trackingId),
   });
 
   systemContent += `\nSearch results:\n${searchResults}\nAnswer from these. Stay in Elio's style.`;

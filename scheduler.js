@@ -6,6 +6,7 @@ import { fromZonedTime, toZonedTime } from "date-fns-tz";
 import { claimReminder, getRecentMessages, releaseReminder, supabase } from "./supabase.js";
 import { composeReply, splitIntoBubbles } from "./llm.js";
 import { track } from "./lib/posthog.js";
+import { setCurrentCity } from "./lib/session.js";
 
 dotenv.config();
 
@@ -29,6 +30,17 @@ const COUNTRY_ALIASES = {
   uk: "United Kingdom",
   uae: "United Arab Emirates",
   india: "India",
+};
+
+// The city-timezones library uses only current official names — so common
+// former/alternate names miss. Map them to the name the library indexes.
+const CITY_ALIASES = {
+  bangalore: "bengaluru",
+  bombay: "mumbai",
+  calcutta: "kolkata",
+  madras: "chennai",
+  peking: "beijing",
+  saigon: "ho chi minh city",
 };
 
 // Waiting to confirm morning vs night for an ambiguous time.
@@ -306,6 +318,20 @@ function dedupeCityRows(rows) {
   });
 }
 
+// "yes bangalore" / "yeah pune" — the user is answering with a city; strip
+// the confirmation prefix so lookup sees the actual place name.
+function stripAffirmativePrefix(text) {
+  return String(text || "")
+    .trim()
+    .replace(/^(yes|yeah|yep|yup|ya|sure|okay|ok|nope|nah|no)[\s,.-]+/i, "")
+    .trim();
+}
+
+function applyCityAlias(place) {
+  const key = norm(place);
+  return CITY_ALIASES[key] || place;
+}
+
 function lookupPlace(input, countryHint = null) {
   const place = input.trim();
   if (!place) return { status: "invalid" };
@@ -395,8 +421,17 @@ export function continuePendingTimezone(chatId, userMessage) {
   const entry = pendingTimezone.get(id);
   if (!entry) return null;
 
-  const place = userMessage.trim();
-  const lookup = lookupPlace(place, entry.country);
+  // Handle "yes bangalore", "yeah pune" — strip the confirmation prefix so
+  // lookup only sees the actual place, then try common historical aliases
+  // (bangalore -> bengaluru, bombay -> mumbai, ...) when the raw name misses.
+  const rawInput = userMessage.trim();
+  const strippedPlace = stripAffirmativePrefix(rawInput) || rawInput;
+  const aliasedPlace = applyCityAlias(strippedPlace);
+
+  let lookup = lookupPlace(strippedPlace, entry.country);
+  if (lookup.status === "invalid" && aliasedPlace !== strippedPlace) {
+    lookup = lookupPlace(aliasedPlace, entry.country);
+  }
 
   if (lookup.status === "ambiguous") {
     entry.country = lookup.country;
@@ -416,6 +451,10 @@ export function continuePendingTimezone(chatId, userMessage) {
   }
 
   pendingTimezone.delete(id);
+
+  // Remember the city the user just confirmed so "here"/"my city" in later
+  // searches uses THIS conversation's city, not a stale Mem0 memory.
+  setCurrentCity(id, strippedPlace);
 
   const reminderResult = startReminder(
     id,
@@ -469,11 +508,11 @@ function formatReminderTime(isoUtc, timezone) {
 
 export { formatReminderTime };
 
-// Words that imply a specific time-of-day even though chrono marks the hour
-// as "not certain" (e.g. "tonight" -> 22:00, "morning" -> 6:00). These count
-// as the user having given a time.
-const TIME_OF_DAY_WORDS =
-  /\b(morning|afternoon|evening|night|noon|midnight|tonight)\b/i;
+// Only truly specific clock words count as an explicit time. "morning",
+// "afternoon", "evening", "night", "tonight" are ranges — chrono guesses a
+// clock hour (e.g. morning -> 06:00) and per brain.md we must ask instead of
+// guessing. Noon and midnight are exact clock times, so they pass through.
+const TIME_OF_DAY_WORDS = /\b(noon|midnight)\b/i;
 
 // Parses a phrase into { hasExplicitTime, remindAt }, or null if unparseable.
 // hasExplicitTime is false when the user gave a day but no time ("tomorrow",
