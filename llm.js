@@ -282,6 +282,8 @@ function describeEvent(event) {
       return `You set a reminder: "${event.title}" at ${event.when}. Confirm naturally — include the exact time from "${event.when}" so they can verify. Do not change the date.`;
     case "reminder_save_failed":
       return "The reminder did NOT get saved — something went wrong on your end. Tell them honestly it didn't work and to try again in a moment. Do NOT say 'all set' or 'i'll ping you'.";
+    case "reminder_update_failed":
+      return "They asked to change or bump their reminder (e.g. to 'now' or a new time), but nothing actually updated — either there's no pending reminder to change, or the time they gave couldn't be understood. Tell them honestly it didn't work and ask them to give a clear day/time. Do NOT say it's done, sent, or confirm any change.";
     case "reminder_cancelled":
       return `You cancelled their reminder: "${event.title}". Confirm it's gone — brief and natural. Do NOT set a new reminder.`;
     case "reminder_cancelled_multi":

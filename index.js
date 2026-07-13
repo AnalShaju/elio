@@ -693,11 +693,24 @@ async function fulfillRoutedDecision(
 
     if (updated) {
       console.log("Reminder updated:", updated.title, "at", updated.remind_at);
-    } else {
-      console.log("Reminder update skipped — no pending reminder");
+      return decision.reply;
     }
 
-    return decision.reply;
+    // Nothing actually changed in the DB (no pending reminder to update, or
+    // the time phrase — e.g. "now" before the "now" fix, or something chrono
+    // can't parse — never resolved). Never hand back the LLM's confirmation
+    // text in that case; that's how "got it, pinging you now" got said while
+    // the reminder silently stayed at its old time.
+    console.log("Reminder update skipped — no pending reminder or unresolvable time");
+    return composeReply(
+      { type: "reminder_update_failed" },
+      userMessage,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+    );
   }
 
   if (decision.type === "search") {
@@ -1008,6 +1021,25 @@ async function handleUserMessage(ctx, userMessage) {
       ),
       userMessage,
     );
+
+    // A new, self-contained reminder request ("remind me at 5pm to call mom")
+    // always starts fresh, even if an older ambiguous morning/night or
+    // city/timezone question is still sitting unanswered from earlier in the
+    // conversation. Without this, the new request silently gets merged into
+    // that stale pending state instead of being handled on its own — the
+    // intended follow-up question never gets asked, and the reminder that
+    // does get saved can end up with the wrong time or task.
+    if (
+      (hasPendingReminder(chatId) || hasPendingTimezone(chatId)) &&
+      decision.type === "reminder" &&
+      parseReminderRequest(userMessage)
+    ) {
+      console.log(
+        "Fresh reminder request overrides stale pending state:",
+        userMessage,
+      );
+      clearPendingReminderState(chatId);
+    }
 
     if (decision.type === "reminder_cancel") {
       reply = await cancelPendingReminder(

@@ -49,12 +49,32 @@ const pendingTime = new Map();
 // Waiting for city/country so we can save the user's timezone.
 const pendingTimezone = new Map();
 
+// An unanswered clarifying question (morning/night? which city?) shouldn't
+// haunt the conversation forever. If the user never replies and comes back
+// hours/days later, a totally unrelated message would otherwise get merged
+// into this stale state instead of being handled fresh.
+const PENDING_STATE_TTL_MS = 10 * 60 * 1000;
+
 export function hasPendingTimezone(chatId) {
-  return pendingTimezone.has(String(chatId));
+  const id = String(chatId);
+  const entry = pendingTimezone.get(id);
+  if (!entry) return false;
+  if (Date.now() - entry.createdAt > PENDING_STATE_TTL_MS) {
+    pendingTimezone.delete(id);
+    return false;
+  }
+  return true;
 }
 
 export function hasPendingReminder(chatId) {
-  return pendingTime.has(String(chatId));
+  const id = String(chatId);
+  const entry = pendingTime.get(id);
+  if (!entry) return false;
+  if (Date.now() - entry.createdAt > PENDING_STATE_TTL_MS) {
+    pendingTime.delete(id);
+    return false;
+  }
+  return true;
 }
 
 export function clearPendingReminderState(chatId) {
@@ -65,7 +85,12 @@ export function clearPendingReminderState(chatId) {
 
 export function askForTimezone(chatId, title, rawTimePhrase, history = []) {
   const phrase = resolveTimePhraseForPending(rawTimePhrase, history);
-  pendingTimezone.set(String(chatId), { title, rawTimePhrase: phrase, country: null });
+  pendingTimezone.set(String(chatId), {
+    title,
+    rawTimePhrase: phrase,
+    country: null,
+    createdAt: Date.now(),
+  });
   track("timezone_asked", chatId);
   return { type: "timezone_needed", title, timePhrase: phrase };
 }
@@ -75,6 +100,7 @@ export function resumePendingTimezone(chatId, title, rawTimePhrase, history = []
     title,
     rawTimePhrase: resolveTimePhraseForPending(rawTimePhrase, history),
     country: null,
+    createdAt: Date.now(),
   });
 }
 
@@ -435,6 +461,7 @@ export function continuePendingTimezone(chatId, userMessage) {
 
   if (lookup.status === "ambiguous") {
     entry.country = lookup.country;
+    entry.createdAt = Date.now();
     pendingTimezone.set(id, entry);
     return {
       event: { type: "timezone_ambiguous_city", country: lookup.country },
@@ -662,9 +689,19 @@ function isBareClockTime(phrase) {
   return /\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\b/.test(normalizeTimePhrase(phrase));
 }
 
+// chrono has no notion of a "now" instant — it needs an actual clock time or
+// date word to parse anything. Without this, "bump it to now" silently fails
+// to resolve and the caller falls back to a no-op title "update" that never
+// touches remind_at, so the bot confirms a change that never happened.
+const NOW_WORDS = /\b(now|right now|immediately|straight ?away|asap)\b/i;
+
 function resolveReminderTime(rawTimePhrase, timezone) {
   const phrase = normalizeTimePhrase(rawTimePhrase);
   if (!phrase) return { status: "invalid" };
+
+  if (NOW_WORDS.test(phrase)) {
+    return { status: "ok", remind_at: new Date().toISOString() };
+  }
 
   if (isBareClockTime(phrase)) {
     return {
@@ -748,7 +785,11 @@ export function startReminder(chatId, title, rawTimePhrase, timezone) {
   const result = resolveReminderTime(phrase, timezone);
 
   if (result.status === "ambiguous") {
-    pendingTime.set(String(chatId), { title, rawTimePhrase: phrase });
+    pendingTime.set(String(chatId), {
+      title,
+      rawTimePhrase: phrase,
+      createdAt: Date.now(),
+    });
     return { event: result.event };
   }
 
@@ -757,7 +798,11 @@ export function startReminder(chatId, title, rawTimePhrase, timezone) {
   // askForTimezone stashes the reminder and asks for a city. The stored
   // rawTimePhrase keeps the day, so the user's reply only needs to add a time.
   if (result.status === "time_needed") {
-    pendingTime.set(String(chatId), { title, rawTimePhrase: phrase });
+    pendingTime.set(String(chatId), {
+      title,
+      rawTimePhrase: phrase,
+      createdAt: Date.now(),
+    });
     return { event: { type: "reminder_time_needed", title } };
   }
 
