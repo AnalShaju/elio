@@ -269,6 +269,18 @@ function coerceReminderDecision(decision, userMessage) {
   };
 }
 
+// User is answering "which city/country?" after a reminder — not starting a
+// new request. "India", "Bangalore", etc. must go through the timezone
+// continuation path so the reminder is actually saved, even when the user
+// already has a timezone row in the DB from an earlier session.
+function isTimezoneFollowUpAnswer(userMessage, previousHistory) {
+  return (
+    looksLikePlaceAnswer(userMessage) &&
+    assistantAskedForTimezone(previousHistory) &&
+    Boolean(findReminderInHistory(previousHistory))
+  );
+}
+
 // Returns true only if the DB insert actually succeeded. Callers use the
 // return value to decide whether to keep the "reminder_saved" event or
 // switch to "reminder_save_failed" — so the bot never says "all set" for a
@@ -549,6 +561,8 @@ async function fulfillReminderDecision(
   if (result.remind_at) {
     const ok = await persistReminderIfReady(chatId, result);
     if (!ok) result.event = { type: "reminder_save_failed" };
+  } else if (result.event?.type === "reminder_saved") {
+    result.event = { type: "reminder_save_failed" };
   }
 
   return composeReply(
@@ -729,14 +743,16 @@ async function fulfillRoutedDecision(
     let reply = decision.reply;
 
     if (applyCorrection) {
-      const timezone = await getUserTimezone(chatId);
-      if (!timezone && replyAsksForTimezone(reply)) {
-        const pending = parseReminderRequest(userMessage);
+      if (replyAsksForTimezone(reply)) {
+        const historyWithUser = [
+          ...previousHistory,
+          { role: "user", content: userMessage },
+        ];
+        const pending =
+          parseReminderRequest(userMessage) ||
+          findReminderInHistory(historyWithUser);
         if (pending) {
-          askForTimezone(chatId, pending.title, pending.timePhrase, [
-            ...previousHistory,
-            { role: "user", content: userMessage },
-          ]);
+          askForTimezone(chatId, pending.title, pending.timePhrase, historyWithUser);
           console.log(
             "Registered timezone flow from chat routing:",
             pending.title,
@@ -1032,7 +1048,8 @@ async function handleUserMessage(ctx, userMessage) {
     if (
       (hasPendingReminder(chatId) || hasPendingTimezone(chatId)) &&
       decision.type === "reminder" &&
-      parseReminderRequest(userMessage)
+      parseReminderRequest(userMessage) &&
+      !isTimezoneFollowUpAnswer(userMessage, previousHistory)
     ) {
       console.log(
         "Fresh reminder request overrides stale pending state:",
@@ -1055,10 +1072,7 @@ async function handleUserMessage(ctx, userMessage) {
       );
     } else if (
       hasPendingTimezone(chatId) ||
-      (!(await getUserTimezone(chatId)) &&
-        looksLikePlaceAnswer(userMessage) &&
-        assistantAskedForTimezone(previousHistory) &&
-        findReminderInHistory(previousHistory))
+      isTimezoneFollowUpAnswer(userMessage, previousHistory)
     ) {
       if (!hasPendingTimezone(chatId)) {
         const recovered = findReminderInHistory(previousHistory);
@@ -1077,13 +1091,28 @@ async function handleUserMessage(ctx, userMessage) {
       const result = continuePendingTimezone(chatId, userMessage);
 
       if (result?.timezone) {
-        await updateUserTimezone(chatId, result.timezone);
-        console.log("Timezone saved:", result.timezone);
+        try {
+          await updateUserTimezone(chatId, result.timezone);
+          console.log("Timezone saved:", result.timezone);
+        } catch (err) {
+          console.error("Timezone save failed:", err.message);
+          track("error_occurred", chatId, {
+            where: "timezone_save",
+            message: err.message,
+          });
+        }
       }
 
       if (result?.remind_at) {
         const ok = await persistReminderIfReady(chatId, result);
         if (!ok) result.event = { type: "reminder_save_failed" };
+      } else if (
+        result?.event?.type === "timezone_saved_reminder_set" ||
+        result?.event?.type === "reminder_saved"
+      ) {
+        // Guard against a success-shaped event when remind_at is missing —
+        // never let composeReply confirm a reminder that was not saved.
+        result.event = { type: "reminder_save_failed" };
       }
 
       reply = await composeReply(
