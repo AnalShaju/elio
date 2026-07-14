@@ -26,6 +26,7 @@ import {
 import {
   askForTimezone,
   assistantAskedForTimezone,
+  assistantAskedForTimeClarification,
   continuePendingReminder,
   continuePendingTimezone,
   clearPendingReminderState,
@@ -34,9 +35,11 @@ import {
   hasPendingTimezone,
   inferTimeCorrectionPhrase,
   looksLikePlaceAnswer,
+  looksLikeTimeClarificationAnswer,
   parseReminderRequest,
   replyAsksForTimezone,
   resolveReminderAt,
+  resumePendingReminder,
   resumePendingTimezone,
   startReminder,
   startReminderScheduler,
@@ -277,6 +280,17 @@ function isTimezoneFollowUpAnswer(userMessage, previousHistory) {
   return (
     looksLikePlaceAnswer(userMessage) &&
     assistantAskedForTimezone(previousHistory) &&
+    Boolean(findReminderInHistory(previousHistory))
+  );
+}
+
+// User is answering "am or pm?" / "what time?" after a reminder. Must go
+// through continuePendingReminder + saveReminder even when Railway lost the
+// in-memory pendingTime Map (restart or another replica).
+function isTimeClarificationFollowUpAnswer(userMessage, previousHistory) {
+  return (
+    looksLikeTimeClarificationAnswer(userMessage) &&
+    assistantAskedForTimeClarification(previousHistory) &&
     Boolean(findReminderInHistory(previousHistory))
   );
 }
@@ -1124,13 +1138,33 @@ async function handleUserMessage(ctx, userMessage) {
         userName,
         chatId,
       );
-    } else if (hasPendingReminder(chatId)) {
+    } else if (
+      hasPendingReminder(chatId) ||
+      isTimeClarificationFollowUpAnswer(userMessage, previousHistory)
+    ) {
+      if (!hasPendingReminder(chatId)) {
+        const recovered = findReminderInHistory(previousHistory);
+        console.log(
+          "Recovered pending time clarification from history:",
+          recovered.title,
+          recovered.timePhrase,
+        );
+        resumePendingReminder(
+          chatId,
+          recovered.title,
+          recovered.timePhrase,
+          previousHistory,
+        );
+      }
+
       const timezone = await getUserTimezone(chatId);
       const result = continuePendingReminder(chatId, userMessage, timezone);
 
       if (result?.remind_at) {
         const ok = await persistReminderIfReady(chatId, result);
         if (!ok) result.event = { type: "reminder_save_failed" };
+      } else if (result?.event?.type === "reminder_saved") {
+        result.event = { type: "reminder_save_failed" };
       }
 
       reply = await composeReply(

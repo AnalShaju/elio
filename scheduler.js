@@ -104,6 +104,65 @@ export function resumePendingTimezone(chatId, title, rawTimePhrase, history = []
   });
 }
 
+// Rebuild AM/PM (or "what time?") pending state from chat history after a
+// Railway restart / multi-instance miss wiped the in-memory Map.
+export function resumePendingReminder(chatId, title, rawTimePhrase, history = []) {
+  pendingTime.set(String(chatId), {
+    title,
+    rawTimePhrase: resolveTimePhraseForPending(rawTimePhrase, history),
+    createdAt: Date.now(),
+  });
+}
+
+// Last assistant turn asked morning vs night / am vs pm / exact clock time.
+export function assistantAskedForTimeClarification(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (msg.role !== "assistant") continue;
+    const text = String(msg.content || "");
+
+    // Timezone questions are a different follow-up path.
+    if (
+      /\b(city|timezone|where are you|what country|where you're based|where are you based|get the time right)\b/i.test(
+        text,
+      )
+    ) {
+      return false;
+    }
+
+    return (
+      /\b(am or pm|a\.m\.|p\.m\.|morning or (?:night|evening)|what time|which time|exact time)\b/i.test(
+        text,
+      ) ||
+      /\b\d{1,2}(?::\d{2})?\s*(?:am or pm|a\.m\. or p\.m\.)\b/i.test(text)
+    );
+  }
+  return false;
+}
+
+// Short answer that finishes an am/pm or "what time?" question: "pm", "am",
+// "7:50 am", "morning", "in 5 minutes", etc.
+export function looksLikeTimeClarificationAnswer(text) {
+  const t = String(text || "").trim();
+  if (!t || t.length > 60) return false;
+  if (/[?]/.test(t)) return false;
+  if (/\b(remind|cancel|weather|news)\b/i.test(t)) return false;
+
+  if (
+    /^(am|pm|a\.m\.|p\.m\.|morning|evening|night|noon|midnight)\b/i.test(t)
+  ) {
+    return true;
+  }
+
+  if (parseMeridiem(t) && extractClock(t)) return true;
+
+  if (/\bin\s+\d+\s*(min|mins|minute|minutes|hour|hours)\b/i.test(t)) {
+    return true;
+  }
+
+  return /\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\s*(?:am|pm)?\b/i.test(t);
+}
+
 // Common misspellings/shorthand for relative days so chrono and the reminder
 // detectors don't silently miss them (e.g. "Tommorow", "tmrw", "tonite").
 function fixDateTypos(phrase) {
