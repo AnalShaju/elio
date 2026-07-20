@@ -663,8 +663,13 @@ async function runSearchReply(
       userName,
       chatId,
     );
-    if (chatId) track("search_used", chatId, { query });
-    return reply;
+    if (isUsableReply(reply) && !/something glitched/i.test(String(reply))) {
+      if (chatId) track("search_used", chatId, { query });
+      return reply;
+    }
+    // LLM returned the last-resort glitch string even though Tavily may have
+    // succeeded — give a clearer, non-LLM failure message instead.
+    console.error("Search reply unusable after LLM compose:", reply);
   } catch (err) {
     console.error("Search error:", err.message);
     if (chatId)
@@ -672,7 +677,10 @@ async function runSearchReply(
         where: "search",
         message: err.message,
       });
-    return composeReply(
+  }
+
+  try {
+    return await composeReply(
       { type: "search_failed" },
       userMessage,
       previousHistory,
@@ -681,6 +689,9 @@ async function runSearchReply(
       userName,
       chatId,
     );
+  } catch (err) {
+    console.error("Search failure compose also failed:", err.message);
+    return "couldn't pull that up right now — try again in a sec?";
   }
 }
 

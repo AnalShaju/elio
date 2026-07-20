@@ -532,7 +532,43 @@ function isSoftFallback(decision) {
 }
 
 function normalizeAction(parsed) {
-  if (!parsed || typeof parsed !== "object" || !parsed.type) return null;
+  if (!parsed || typeof parsed !== "object") return null;
+
+  // Newer prompt drafts used "action" instead of "type". Accept both so a
+  // mismatched brain.md can't silently break routing.
+  if (!parsed.type && parsed.action) {
+    const action = String(parsed.action).trim().toLowerCase();
+    const mapped =
+      action === "remind"
+        ? "reminder"
+        : action === "ask_clarification"
+          ? "ask"
+          : action === "memory_save"
+            ? "chat"
+            : action;
+    parsed = { ...parsed, type: mapped };
+    if (mapped === "reminder") {
+      parsed.title =
+        parsed.title ||
+        parsed.reminder_topic ||
+        parsed.metadata?.reminder_topic ||
+        "";
+      parsed.time_phrase =
+        parsed.time_phrase ||
+        parsed.reminder_time ||
+        parsed.metadata?.reminder_time ||
+        "";
+    }
+    if (mapped === "search") {
+      parsed.query =
+        parsed.query ||
+        parsed.search_query ||
+        parsed.metadata?.search_query ||
+        "";
+    }
+  }
+
+  if (!parsed.type) return null;
 
   if (parsed.type === "ask") {
     const reply = chatReplyFromParsed(parsed);
@@ -619,6 +655,39 @@ function normalizeDecision(raw) {
     return { type: "needs_compose" };
   }
 
+  // Same "action" → "type" bridge as normalizeAction, for top-level decisions.
+  if (parsed && !parsed.type && parsed.action) {
+    const action = String(parsed.action).trim().toLowerCase();
+    const mapped =
+      action === "remind"
+        ? "reminder"
+        : action === "ask_clarification"
+          ? "ask"
+          : action === "memory_save"
+            ? "chat"
+            : action;
+    parsed.type = mapped;
+    if (mapped === "reminder") {
+      parsed.title =
+        parsed.title ||
+        parsed.reminder_topic ||
+        parsed.metadata?.reminder_topic ||
+        "";
+      parsed.time_phrase =
+        parsed.time_phrase ||
+        parsed.reminder_time ||
+        parsed.metadata?.reminder_time ||
+        "";
+    }
+    if (mapped === "search") {
+      parsed.query =
+        parsed.query ||
+        parsed.search_query ||
+        parsed.metadata?.search_query ||
+        "";
+    }
+  }
+
   if (parsed && !parsed.type) {
     const loose = chatReplyFromParsed(parsed);
     if (loose && !isBareJsonShell(loose)) {
@@ -689,7 +758,11 @@ export async function getChatReplyWithSearch(
   userName = null,
   trackingId = null,
 ) {
-  let systemContent = SYSTEM_PROMPT;
+  // PLAIN_TEXT_SUFFIX is required here: brain.md / routing prompts may tell
+  // the model to emit JSON, but search answers must be plain chat text. Without
+  // this override the model often returns {"action":"search","reply":""} and
+  // the user only sees the "something glitched" fallback.
+  let systemContent = `${SYSTEM_PROMPT}${PLAIN_TEXT_SUFFIX}`;
   systemContent = appendContextToSystem(systemContent, {
     memories,
     conversationSummary,
@@ -697,7 +770,7 @@ export async function getChatReplyWithSearch(
     currentCity: getCurrentCity(trackingId),
   });
 
-  systemContent += `\nSearch results:\n${searchResults}\nAnswer from these. Stay in Elio's style.`;
+  systemContent += `\nSearch results:\n${searchResults}\nAnswer from these in plain message text only — never JSON. Stay in Elio's style.`;
 
   const messages = [
     { role: "system", content: systemContent },
