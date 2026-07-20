@@ -115,6 +115,19 @@ function assistantAskedForName(history) {
   return false;
 }
 
+// Only save a captured "name" if it actually looks like a person's name.
+// Blocks the class of bug where "It's already 2:34" saved "already 2:34" as
+// the user's name because the regex was too permissive.
+function looksLikeRealName(candidate) {
+  const c = String(candidate || "").trim();
+  if (c.length < 2 || c.length > 30) return false;
+  if (/\d/.test(c)) return false;
+  if (/[?!:;@#$%&*_+={}[\]<>/\\|~`^]/.test(c)) return false;
+  if (c.split(/\s+/).length > 3) return false;
+  if (!/^[\p{L}\p{M}][\p{L}\p{M}'\-\s]*$/u.test(c)) return false;
+  return true;
+}
+
 function extractProvidedName(text) {
   const t = String(text || "").trim();
   const patterns = [
@@ -125,7 +138,8 @@ function extractProvidedName(text) {
   for (const pattern of patterns) {
     const match = t.match(pattern);
     if (match) {
-      return match[1].replace(/[.!?,]+$/, "").trim();
+      const candidate = match[1].replace(/[.!?,]+$/, "").trim();
+      if (looksLikeRealName(candidate)) return candidate;
     }
   }
 
@@ -188,6 +202,7 @@ async function resolveAndMaybeSaveUserName(
   if (
     !name &&
     looksLikeNameAnswer(userMessage) &&
+    looksLikeRealName(userMessage) &&
     assistantAskedForName(previousHistory)
   ) {
     const saved = await updateUserName(chatId, userMessage.trim());
