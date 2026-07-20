@@ -17,8 +17,8 @@ const SYSTEM_PROMPT = readFileSync(
 
 const API_URL = "https://openrouter.ai/api/v1/chat/completions";
 const MODEL =
-  process.env.OPENROUTER_MODEL || "anthropic/claude-sonnet-5";
-const TIMEOUT_MS = 30000;
+  process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
+const TIMEOUT_MS = 20000;
 
 const PLAIN_TEXT_SUFFIX =
   "\n\nOutput plain message text only — never JSON, never markdown headers.";
@@ -26,11 +26,16 @@ const PLAIN_TEXT_SUFFIX =
 const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 
 async function llmReply(messages, maxTokens = 250, trackingId = null) {
-  for (const temp of [0.7, 0.4]) {
-    const raw = await callLlm(messages, maxTokens, temp, TIMEOUT_MS, false, trackingId);
-    const reply = cleanReply(raw);
-    if (isUsableReply(reply)) return reply;
-  }
+  // One primary attempt — a second full LLM round-trip on soft failure was
+  // making every "almost good" reply feel ~2x slower.
+  const raw = await callLlm(messages, maxTokens, 0.6, TIMEOUT_MS, false, trackingId);
+  const reply = cleanReply(raw);
+  if (isUsableReply(reply)) return reply;
+
+  const retry = await callLlm(messages, maxTokens, 0.3, TIMEOUT_MS, false, trackingId);
+  const retryReply = cleanReply(retry);
+  if (isUsableReply(retryReply)) return retryReply;
+
   return LAST_RESORT_REPLY;
 }
 

@@ -68,7 +68,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-const DEBOUNCE_MS = 500;
+const DEBOUNCE_MS = 300;
 const RETURN_GAP_MS = 3 * 24 * 60 * 60 * 1000; // 3 days quiet → counts as "came back"
 
 const messageBuffers = new Map();
@@ -85,8 +85,8 @@ const bot = new Telegraf(BOT_TOKEN);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function getTypingDelay(text) {
-  // Keep a tiny human pause, but don't make replies feel laggy.
-  return Math.min(700, Math.max(150, text.length * 18));
+  // Near-instant send — only a tiny stagger between multi-bubble replies.
+  return Math.min(180, Math.max(40, text.length * 8));
 }
 
 function isNameQuestion(text) {
@@ -968,14 +968,18 @@ async function sendSequence(ctx, messages) {
     }
     await sleep(getTypingDelay(messages[i]));
     await sendTelegram(ctx, () => ctx.reply(messages[i]));
-    if (i < messages.length - 1) await sleep(300);
+    if (i < messages.length - 1) await sleep(80);
   }
 }
 
 async function fetchMemories(chatId, query, userName = null) {
   const currentCity = getCurrentCity(chatId);
   try {
-    const raw = await retrieveMemory(chatId, query);
+    // Cap Mem0 wait so a slow memory API can't stall every reply.
+    const raw = await Promise.race([
+      retrieveMemory(chatId, query),
+      new Promise((resolve) => setTimeout(() => resolve([]), 1200)),
+    ]);
     return filterCityMemories(filterNameMemories(raw, userName), currentCity);
   } catch (err) {
     console.error("Mem0 retrieve error:", err.message);
@@ -1066,17 +1070,25 @@ async function handleUserMessage(ctx, userMessage) {
 
   await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
 
+  // Show typing ASAP so the wait feels shorter while we hit DB / LLM.
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
   await saveMessage(chatId, "user", userMessage);
 
   const { recentMessages, summary: conversationSummary } =
     await loadConversationContext(chatId);
   const previousHistory = recentMessages.slice(0, -1);
-  const userName = await resolveAndMaybeSaveUserName(
-    chatId,
-    userMessage,
-    previousHistory,
-  );
-  const memories = await fetchMemories(chatId, userMessage, userName);
+
+  // Name resolve + Mem0 in parallel — both are network round-trips.
+  const [userName, rawMemories] = await Promise.all([
+    resolveAndMaybeSaveUserName(chatId, userMessage, previousHistory),
+    fetchMemories(chatId, userMessage, null),
+  ]);
+  const memories = filterNameMemories(rawMemories, userName);
 
   let reply;
 
