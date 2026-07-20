@@ -770,7 +770,22 @@ export async function getChatReplyWithSearch(
     currentCity: getCurrentCity(trackingId),
   });
 
-  systemContent += `\nSearch results:\n${searchResults}\nAnswer from these in plain message text only — never JSON. Stay in Elio's style.`;
+  const todayLabel = new Date().toLocaleDateString("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+
+  systemContent += `\nToday's date: ${todayLabel}.
+Search results:
+${searchResults}
+
+Rules for this reply:
+- Answer ONLY from the search results above. Do not invent scores, winners, dates, cities, or weather.
+- If results conflict or don't clearly answer the question, say you're not sure / couldn't confirm — do not guess.
+- Ignore betting tips, ads, and opinion fluff unless the user asked for that.
+- Plain message text only — never JSON. Stay in Elio's style.`;
 
   const messages = [
     { role: "system", content: systemContent },

@@ -68,7 +68,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-const DEBOUNCE_MS = 1000;
+const DEBOUNCE_MS = 500;
 const RETURN_GAP_MS = 3 * 24 * 60 * 60 * 1000; // 3 days quiet → counts as "came back"
 
 const messageBuffers = new Map();
@@ -85,7 +85,8 @@ const bot = new Telegraf(BOT_TOKEN);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function getTypingDelay(text) {
-  return Math.min(2500, Math.max(600, text.length * 45));
+  // Keep a tiny human pause, but don't make replies feel laggy.
+  return Math.min(700, Math.max(150, text.length * 18));
 }
 
 function isNameQuestion(text) {

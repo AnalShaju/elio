@@ -71,16 +71,53 @@ function formatSearchResults(results) {
   return results
     .map((item, index) => {
       const parts = [`${index + 1}. ${item.title}`, item.content];
+      if (item.publishedDate || item.published_date) {
+        parts.push(`Published: ${item.publishedDate || item.published_date}`);
+      }
       if (item.url) parts.push(`Source: ${item.url}`);
       return parts.join("\n");
     })
     .join("\n\n");
 }
 
+function enrichSearchQuery(query) {
+  const q = String(query || "").trim();
+  if (!q) return q;
+
+  // Anchor relative words ("yesterday", "today") to a real calendar date so
+  // the search engine and the LLM don't invent a mismatched game/day.
+  const today = new Date();
+  const yday = new Date(today);
+  yday.setDate(today.getDate() - 1);
+  const fmt = (d) =>
+    d.toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+
+  let enriched = q;
+  if (/\byesterday\b/i.test(enriched)) {
+    enriched = enriched.replace(/\byesterday\b/gi, `yesterday (${fmt(yday)})`);
+  }
+  if (/\btoday\b/i.test(enriched)) {
+    enriched = enriched.replace(/\btoday\b/gi, `today (${fmt(today)})`);
+  }
+
+  return enriched;
+}
+
 async function searchWeb(query) {
-  const response = await client.search(query, {
+  const enriched = enrichSearchQuery(query);
+  const isNewsOrSports =
+    /\b(fifa|match|score|scores|won|winner|news|world cup|football|soccer|cricket|nba|nfl)\b/i.test(
+      enriched,
+    );
+
+  const response = await client.search(enriched, {
     maxResults: 5,
     searchDepth: "basic",
+    ...(isNewsOrSports ? { topic: "news" } : {}),
   });
 
   return formatSearchResults(response.results);
