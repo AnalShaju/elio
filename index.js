@@ -68,7 +68,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.replace(/\/$/, "");
 const PORT = 3001;
 const WEBHOOK_PATH = "/webhook";
-const DEBOUNCE_MS = 2000;
+const DEBOUNCE_MS = 1000;
 const RETURN_GAP_MS = 3 * 24 * 60 * 60 * 1000; // 3 days quiet → counts as "came back"
 
 const messageBuffers = new Map();
@@ -244,6 +244,45 @@ function inferCorrectedTitle(userMessage, previousTitle) {
   }
 
   return newTokens.join(" ");
+}
+
+// A chat bubble that looks like a reminder confirmation: "got it, i'll ping
+// you at 6:20 pm on 20 jul", "i'll remind you at 5:03 am", etc. These are
+// only allowed from the backend's reminder_saved event — the LLM should
+// never invent them in a chat reply. If it does, drop that bubble so the
+// user doesn't see a phantom confirmation for a reminder that was never
+// actually saved to Supabase.
+const PHANTOM_REMINDER_LINE =
+  /\b(i(?:'ll| will)\s+(?:ping|remind)\s+you|got\s+(?:it|you|that)[,!.]*\s+i(?:'ll| will)\s+(?:ping|remind))\b/i;
+
+function stripPhantomReminderConfirmation(reply) {
+  const text = String(reply || "");
+  if (!text.trim()) return reply;
+
+  const parts = text
+    .split(/\s*\|\s*|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (parts.length <= 1) return reply;
+
+  const kept = parts.filter((part) => !PHANTOM_REMINDER_LINE.test(part));
+
+  if (kept.length === parts.length) return reply;
+
+  if (kept.length === 0) {
+    console.warn(
+      "Dropped whole chat reply — was only phantom reminder text:",
+      text,
+    );
+    return "";
+  }
+
+  console.warn(
+    "Stripped phantom reminder confirmation from chat reply:",
+    parts.filter((part) => PHANTOM_REMINDER_LINE.test(part)),
+  );
+  return kept.join(" | ");
 }
 
 function coerceReminderDecision(decision, userMessage) {
@@ -755,6 +794,13 @@ async function fulfillRoutedDecision(
 
   if (decision.type === "chat") {
     let reply = decision.reply;
+
+    // The LLM sometimes fakes reminder confirmations inside a chat reply
+    // ("got it, i'll ping you at 6:20 pm on 20 jul") even though no reminder
+    // was ever saved. Backend is the only allowed source of reminder
+    // confirmations. If the reply contains one, strip that bubble so the
+    // user doesn't see a phantom "set" when nothing was actually scheduled.
+    reply = stripPhantomReminderConfirmation(reply);
 
     if (applyCorrection) {
       if (replyAsksForTimezone(reply)) {

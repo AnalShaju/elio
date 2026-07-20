@@ -930,30 +930,92 @@ export function continuePendingReminder(chatId, userReply, timezone) {
 
 // --- Due reminder cron (sends reminders when remind_at is reached) ---
 
+// Wall-clock cap on any external call so a hung network request can't lock
+// the whole scheduler behind `processing = true`. Node-fetch/Telegraf don't
+// enforce a hard timeout by default, so we do it here.
+const REMINDER_CALL_TIMEOUT_MS = 20_000;
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+// Cleaner than "reminder: <title>": read as a nudge, not a stack trace.
+// Used only when the LLM ping composition fails, so the user still gets
+// notified at the right minute instead of hours late.
+function fallbackReminderText(title) {
+  const clean = String(title || "").trim();
+  if (!clean || clean.toLowerCase() === "reminder") {
+    return "hey — your reminder just hit ⏰";
+  }
+  return `hey — reminder: ${clean} ⏰`;
+}
+
+async function composeReminderPingText(claimed) {
+  try {
+    const history = await withTimeout(
+      getRecentMessages(claimed.chat_id, 10),
+      REMINDER_CALL_TIMEOUT_MS,
+      "getRecentMessages",
+    );
+    const text = await withTimeout(
+      composeReply(
+        { type: "reminder_fire", title: claimed.title },
+        "",
+        history,
+        [],
+        null,
+        null,
+        claimed.chat_id,
+      ),
+      REMINDER_CALL_TIMEOUT_MS,
+      "composeReply(reminder_fire)",
+    );
+
+    const bubbles = splitIntoBubbles(text);
+    if (bubbles.length > 0) return { bubbles, fromLlm: true };
+  } catch (err) {
+    console.error(
+      "Reminder ping compose failed, using fallback:",
+      claimed.title,
+      err.message,
+    );
+    track("error_occurred", claimed.chat_id, {
+      where: "reminder_compose",
+      message: err.message,
+    });
+  }
+
+  return { bubbles: [fallbackReminderText(claimed.title)], fromLlm: false };
+}
+
 async function sendDueReminder(reminder) {
   const claimed = await claimReminder(reminder.id);
   if (!claimed) return;
 
+  const { bubbles, fromLlm } = await composeReminderPingText(claimed);
+
   try {
-    const history = await getRecentMessages(claimed.chat_id, 10);
-    const text = await composeReply(
-      { type: "reminder_fire", title: claimed.title },
-      "",
-      history,
-      [],
-      null,
-      null,
-      claimed.chat_id,
-    );
-
-    const bubbles = splitIntoBubbles(text);
-    if (bubbles.length === 0) {
-      throw new Error("Empty reminder ping text");
-    }
-
     let lastSent = null;
     for (let i = 0; i < bubbles.length; i++) {
-      lastSent = await telegram.sendMessage(claimed.chat_id, bubbles[i]);
+      lastSent = await withTimeout(
+        telegram.sendMessage(claimed.chat_id, bubbles[i]),
+        REMINDER_CALL_TIMEOUT_MS,
+        "telegram.sendMessage",
+      );
       if (i < bubbles.length - 1) await sleep(300);
     }
 
@@ -961,9 +1023,19 @@ async function sendDueReminder(reminder) {
       throw new Error("Telegram did not confirm the message");
     }
 
-    console.log("Reminder sent:", claimed.title);
-    track("reminder_delivered", claimed.chat_id, { title: claimed.title });
+    console.log(
+      "Reminder sent:",
+      claimed.title,
+      fromLlm ? "" : "(fallback text)",
+    );
+    track("reminder_delivered", claimed.chat_id, {
+      title: claimed.title,
+      fallback: !fromLlm,
+    });
   } catch (err) {
+    // Only release if Telegram itself failed. If we already switched to the
+    // plain fallback and Telegram still can't deliver, keep the row for the
+    // next cron cycle so the user isn't lost forever.
     await releaseReminder(claimed.id);
     throw err;
   }
@@ -978,10 +1050,29 @@ async function cancelDuplicateReminder(reminder) {
 }
 
 let lastError = "";
+let processingStartedAt = 0;
+
+// If a previous tick has been "running" for longer than this, assume it's
+// wedged (hung fetch, blocked promise, etc.) and force-unlock so future
+// ticks can fire. Without this, one hang = every future reminder is late
+// until the process is restarted — exactly the "delayed by hours" symptom.
+const PROCESSING_STALL_MS = 3 * 60 * 1000;
 
 async function checkDueReminders() {
-  if (processing) return;
+  if (processing) {
+    if (Date.now() - processingStartedAt > PROCESSING_STALL_MS) {
+      console.warn(
+        "Scheduler tick appears wedged for",
+        Math.round((Date.now() - processingStartedAt) / 1000),
+        "s — force-unlocking",
+      );
+      processing = false;
+    } else {
+      return;
+    }
+  }
   processing = true;
+  processingStartedAt = Date.now();
 
   try {
     const now = new Date().toISOString();
