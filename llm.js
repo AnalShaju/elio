@@ -354,7 +354,7 @@ function describeEvent(event) {
         ? "You couldn't find that city. Ask them to try again."
         : "You couldn't find that place. Ask for a city or country name.";
     case "timezone_saved_reminder_set":
-      return `Their timezone is now saved (${event.timezone}). You also set a reminder: "${event.title}" at ${event.when}. Confirm both naturally. Use the exact date/time in "${event.when}" — do not change today to tomorrow or vice versa.`;
+      return `Their timezone is now saved (${event.timezone}). You also set a reminder: "${event.title}" at ${event.when}. Confirm both naturally. Use the exact date/time in "${event.when}" — do not change today to tomorrow or vice versa. React to what the reminder is ABOUT (warm events → warmth + one curious friend question; heavy → gentle; routine → plain confirm only).`;
     case "timezone_saved_reminder_pending":
       return `Their timezone is now saved (${event.timezone}). You still need to clarify the reminder time (see next part). ${describeEvent(event.next)}`;
     case "reminder_time_needed":
@@ -368,7 +368,14 @@ function describeEvent(event) {
     case "reminder_time_still_ambiguous":
       return "You still aren't sure if they meant morning or night. Ask again simply.";
     case "reminder_saved":
-      return `You set a reminder: "${event.title}" at ${event.when}. Confirm naturally — include the exact time from "${event.when}" so they can verify. Do not change the date.`;
+      return `You set a reminder: "${event.title}" at ${event.when}. Confirm it naturally and include the exact time from "${event.when}" so they can verify — do not change the date.
+
+Also react to WHAT the reminder is about, the way a real friend would — not just a scheduling bot:
+- Happy/warm (birthday, anniversary, celebration, date, festival): genuine warmth + one curious follow-up (gift ideas, what they're planning, special food, "wish them from me"). Example vibe: "aww tell her i said happy birthday|got you for 10:44|what are you getting her"
+- Heavy (funeral, breakup, surgery, exam stress): gentle acknowledgment first, then the confirm — no curious chatter
+- Routine (gym, water, trash, call, stop working): plain confirm only — don't manufacture feeling or ask filler questions
+
+Never open with a bare "got it." Keep it to 2-3 short bubbles max.`;
     case "reminder_save_failed":
       return "The reminder did NOT get saved — something went wrong on your end. Tell them honestly it didn't work and to try again in a moment. Do NOT say 'all set' or 'i'll ping you'.";
     case "reminder_update_failed":
