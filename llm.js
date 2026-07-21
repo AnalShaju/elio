@@ -27,18 +27,45 @@ Output ONLY the plain message text the user should read on Telegram. Never JSON.
 
 const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 
-async function llmReply(messages, maxTokens = 250, trackingId = null) {
-  // One primary attempt — a second full LLM round-trip on soft failure was
-  // making every "almost good" reply feel ~2x slower.
-  const raw = await callLlm(messages, maxTokens, 0.6, TIMEOUT_MS, false, trackingId);
-  const reply = cleanReply(raw);
-  if (isUsableReply(reply)) return reply;
+async function llmReply(messages, maxTokens = 350, trackingId = null) {
+  // One primary attempt — a second full LLM round-trip only on soft failure /
+  // truncated scrap (e.g. "ro" from a cut-off JSON reply), not on every call.
+  const first = await callLlm(messages, maxTokens, 0.6, TIMEOUT_MS, false, trackingId);
+  const reply = cleanReply(first.content);
+  if (isUsableReply(reply) && !looksTruncatedOutput(reply, first.finishReason)) {
+    return reply;
+  }
 
-  const retry = await callLlm(messages, maxTokens, 0.3, TIMEOUT_MS, false, trackingId);
-  const retryReply = cleanReply(retry);
-  if (isUsableReply(retryReply)) return retryReply;
+  const retry = await callLlm(
+    messages,
+    Math.max(maxTokens, 450),
+    0.3,
+    TIMEOUT_MS,
+    false,
+    trackingId,
+  );
+  const retryReply = cleanReply(retry.content);
+  if (isUsableReply(retryReply) && !looksTruncatedOutput(retryReply, retry.finishReason)) {
+    return retryReply;
+  }
 
   return LAST_RESORT_REPLY;
+}
+
+// Reject scraps like "ro" that come from a mid-word / mid-JSON cutoff.
+function looksTruncatedOutput(reply, finishReason) {
+  const t = String(reply || "").trim();
+  if (!t) return true;
+  if (finishReason === "length" && t.length < 40) return true;
+  // Mid-word cutoffs: ends with a lonely lowercase stub that isn't a real short reply
+  if (/^[a-z]{1,3}$/i.test(t) && !isAllowedShortReply(t)) return true;
+  return false;
+}
+
+function isAllowedShortReply(text) {
+  return /^(ok|k|kk|lol|lmao|fr|yep|yeah|yah|nah|nope|hmm|hm|aww|ugh|haha|hehe|same|true|fair|wow|oh|ay|ayo|bet|sure|idk|tbh|ngl|rip|damn|oof|wait|what|hey|hi|yo|sup|ty|np|dw)$/i.test(
+    String(text || "").trim(),
+  );
 }
 
 function isBareJsonShell(text) {
@@ -59,9 +86,14 @@ function sanitizeHistory(history = []) {
 
       if (msg.role === "assistant" && looksLikeJsonReply(content)) {
         const recovered = recoverReplyFromJsonLike(content);
-        if (recovered) return { role: msg.role, content: recovered };
+        if (recovered && isUsableReply(recovered)) {
+          return { role: msg.role, content: recovered };
+        }
         return null;
       }
+
+      // Don't let truncated scraps ("ro") poison the next turn.
+      if (msg.role === "assistant" && !isUsableReply(content)) return null;
 
       return msg;
     })
@@ -83,18 +115,32 @@ function looksLikeJsonReply(text) {
 // pretty-printed across lines, or wrapped in a ``` fence. Handles the exact
 // classes of bug seen: {"type":"chat","reply":"oh...   (no closing brace),
 // multi-line pretty JSON split into bubbles, ```json fenced blobs, etc.
+// IMPORTANT: if the JSON was cut mid-string (e.g. "reply":"ro), do NOT return
+// the stub — returning "ro" is worse than failing and retrying.
 function recoverReplyFromJsonLike(raw) {
   const stripped = String(raw || "")
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "");
 
+  const replyFieldClosed = /"(?:reply|response|message|text)"\s*:\s*"(?:[^"\\]|\\.)*"/i.test(
+    stripped,
+  );
+  const jsonClosed =
+    stripped.endsWith("}") &&
+    (stripped.match(/\{/g) || []).length <= (stripped.match(/\}/g) || []).length;
+
   const balanced = closeUnclosedJson(stripped);
   if (balanced) {
     try {
       const obj = JSON.parse(balanced);
       const extracted = extractReplyFromJsonObject(obj);
-      if (extracted) return extracted;
+      if (extracted) {
+        // Truncated JSON that only captured a few chars of the reply → scrap.
+        if (!replyFieldClosed && extracted.trim().length < 24) return null;
+        if (!jsonClosed && extracted.trim().length < 16) return null;
+        return extracted;
+      }
     } catch {
       // fall through to regex extract
     }
@@ -104,11 +150,14 @@ function recoverReplyFromJsonLike(raw) {
     /"(?:reply|response|message|text)"\s*:\s*"((?:[^"\\]|\\.)*?)(?:"|$)/i,
   );
   if (match) {
+    let recovered;
     try {
-      return JSON.parse(`"${match[1]}"`);
+      recovered = JSON.parse(`"${match[1]}"`);
     } catch {
-      return match[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+      recovered = match[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
     }
+    if (!replyFieldClosed && String(recovered).trim().length < 24) return null;
+    return recovered;
   }
 
   return null;
@@ -167,7 +216,7 @@ export function splitIntoBubbles(reply) {
   return normalizeBubbleSeparators(String(reply))
     .split("|")
     .map((b) => b.trim())
-    .filter(Boolean);
+    .filter((b) => b && (b.length > 3 || isAllowedShortReply(b)));
 }
 
 function tryExtractJsonReply(stripped) {
@@ -297,7 +346,7 @@ ${lines}`;
     trackingId,
   );
 
-  const summary = cleanReply(raw);
+  const summary = cleanReply(raw.content);
   return summary || existingSummary?.trim() || null;
 }
 
@@ -322,7 +371,7 @@ export async function getChatReply(
     { role: "user", content: userMessage },
   ];
 
-  return llmReply(messages, 250, trackingId);
+  return llmReply(messages, 350, trackingId);
 }
 
 function describeEvent(event) {
@@ -448,7 +497,7 @@ export async function composeReply(
     });
   }
 
-  return llmReply(messages, 250, trackingId);
+  return llmReply(messages, 350, trackingId);
 }
 
 export async function decideMessage(
@@ -474,11 +523,11 @@ export async function decideMessage(
   ];
 
   let raw = await callLlm(messages, 600, 0.3, TIMEOUT_MS, true, trackingId);
-  let decision = normalizeDecision(raw);
+  let decision = normalizeDecision(raw.content);
 
   if (isSoftFallback(decision)) {
     raw = await callLlm(messages, 600, 0.2, TIMEOUT_MS, true, trackingId);
-    decision = normalizeDecision(raw);
+    decision = normalizeDecision(raw.content);
   }
 
   if (decision.type === "needs_compose") {
@@ -842,7 +891,16 @@ export function isUsableReply(reply) {
   if (reply == null) return false;
   const t = String(reply).trim();
   if (!t) return false;
-  return !/^(null|\[null\]|undefined)$/i.test(t);
+  if (/^(null|\[null\]|undefined)$/i.test(t)) return false;
+
+  // Drop truncated scraps ("ro", "th", "a") — real short replies are allowlisted.
+  const bubbles = t.split("|").map((b) => b.trim()).filter(Boolean);
+  if (bubbles.length === 0) return false;
+  if (bubbles.every((b) => b.length <= 3 && !isAllowedShortReply(b))) return false;
+  if (bubbles.length === 1 && bubbles[0].length <= 2 && !isAllowedShortReply(bubbles[0])) {
+    return false;
+  }
+  return true;
 }
 
 export async function getChatReplyWithSearch(
@@ -889,7 +947,7 @@ Rules for this reply:
     { role: "user", content: userMessage },
   ];
 
-  return llmReply(messages, 250, trackingId);
+  return llmReply(messages, 350, trackingId);
 }
 
 function parseJsonFromReply(raw) {
@@ -999,7 +1057,10 @@ async function callLlm(
         });
       }
 
-      return message?.content || "";
+      return {
+        content: message?.content || "",
+        finishReason: data.choices?.[0]?.finish_reason || null,
+      };
     }
 
     const error = await response.text();
