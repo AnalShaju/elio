@@ -247,7 +247,7 @@ function appendContextToSystem(
   let content = systemContent;
 
   if (userName) {
-    content += `\n\nThe user's name is ${userName}. You already know this — use it confidently when relevant. Never say you don't know their name or ask what they're called.`;
+    content += `\n\nThe user's name is ${userName}. You know it — never ask again, never say you don't know it. But do NOT sprinkle it into replies. Real friends almost never say each other's name in casual texting. Use it only when it genuinely lands: a warm greeting after a long gap, a moment of real care or concern, or gentle emphasis on something serious. Default: no name at all. If you catch yourself opening or ending a bubble with their name for no reason, drop it.`;
   }
 
   // Current-conversation city always outranks stored memory. If the user just
