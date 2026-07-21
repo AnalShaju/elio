@@ -20,8 +20,10 @@ const MODEL =
   process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
 const TIMEOUT_MS = 20000;
 
-const PLAIN_TEXT_SUFFIX =
-  "\n\nOutput plain message text only — never JSON, never markdown headers.";
+const PLAIN_TEXT_SUFFIX = `
+
+CRITICAL OUTPUT FORMAT — HARD RULE:
+Output ONLY the plain message text the user should read on Telegram. Never JSON. Never a code fence. Never keys like "type", "action", "reply". Never wrap in braces { }. If your first character would be "{", stop and start over with the actual message. Use "|" only to split bubbles. Nothing else about the reply's structure — just the words.`;
 
 const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 
@@ -44,14 +46,104 @@ function isBareJsonShell(text) {
   return t === "{}" || /^\{\s*\}$/.test(t);
 }
 
-// Drop broken assistant turns (e.g. "{}") so they don't poison the next LLM call.
+// Drop or fix broken assistant turns so they don't poison the next LLM call.
+// If a past assistant reply was raw JSON (bug that used to leak into chat),
+// we recover the human-readable "reply" and use that so the model doesn't
+// mirror the bad format on its next turn.
 function sanitizeHistory(history = []) {
-  return history.filter((msg) => {
-    const content = String(msg.content || "").trim();
-    if (!content) return false;
-    if (isBareJsonShell(content)) return false;
-    return true;
-  });
+  return history
+    .map((msg) => {
+      const content = String(msg.content || "").trim();
+      if (!content) return null;
+      if (isBareJsonShell(content)) return null;
+
+      if (msg.role === "assistant" && looksLikeJsonReply(content)) {
+        const recovered = recoverReplyFromJsonLike(content);
+        if (recovered) return { role: msg.role, content: recovered };
+        return null;
+      }
+
+      return msg;
+    })
+    .filter(Boolean);
+}
+
+function looksLikeJsonReply(text) {
+  const t = String(text || "").trim();
+  if (!t.startsWith("{") && !t.startsWith("```")) return false;
+  return (
+    /"type"\s*:/i.test(t) ||
+    /"action"\s*:/i.test(t) ||
+    /"reply"\s*:/i.test(t) ||
+    /"response"\s*:/i.test(t)
+  );
+}
+
+// Extract the "reply" (or equivalent) value even if the JSON is truncated,
+// pretty-printed across lines, or wrapped in a ``` fence. Handles the exact
+// classes of bug seen: {"type":"chat","reply":"oh...   (no closing brace),
+// multi-line pretty JSON split into bubbles, ```json fenced blobs, etc.
+function recoverReplyFromJsonLike(raw) {
+  const stripped = String(raw || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "");
+
+  const balanced = closeUnclosedJson(stripped);
+  if (balanced) {
+    try {
+      const obj = JSON.parse(balanced);
+      const extracted = extractReplyFromJsonObject(obj);
+      if (extracted) return extracted;
+    } catch {
+      // fall through to regex extract
+    }
+  }
+
+  const match = stripped.match(
+    /"(?:reply|response|message|text)"\s*:\s*"((?:[^"\\]|\\.)*?)(?:"|$)/i,
+  );
+  if (match) {
+    try {
+      return JSON.parse(`"${match[1]}"`);
+    } catch {
+      return match[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+    }
+  }
+
+  return null;
+}
+
+function closeUnclosedJson(text) {
+  const t = String(text || "").trim();
+  if (!t.startsWith("{")) return null;
+  let open = 0;
+  let close = 0;
+  let inString = false;
+  let escape = false;
+  for (const ch of t) {
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") open++;
+    else if (ch === "}") close++;
+  }
+  const missing = open - close;
+  if (missing <= 0 && !inString) return t;
+  let padded = t;
+  if (inString) padded += '"';
+  padded += "}".repeat(Math.max(0, missing));
+  return padded;
 }
 
 function extractReplyFromJsonObject(obj) {
@@ -97,27 +189,19 @@ function cleanReply(raw) {
 
   if (isBareJsonShell(stripped)) return "";
 
+  // First: if this reply is JSON-shaped in ANY way (complete, truncated,
+  // pretty-printed across lines, or fenced), always try to recover the
+  // reply value before falling through to line-splitting — otherwise the
+  // raw braces + newlines end up rendered as separate Telegram bubbles.
+  if (looksLikeJsonReply(stripped)) {
+    const recovered = recoverReplyFromJsonLike(stripped);
+    if (recovered) return cleanReply(recovered);
+    return "";
+  }
+
   const jsonReply = tryExtractJsonReply(stripped);
   if (jsonReply) {
     return cleanReply(jsonReply);
-  }
-
-  // Routing JSON without a user-facing reply field — strip it.
-  if (
-    /^\{[\s\S]*"type"\s*:\s*"(reminder|search)"[\s\S]*\}$/i.test(stripped)
-  ) {
-    return "";
-  }
-
-  // chat/ask/reminder_update/reminder_cancel JSON — extract reply field if present.
-  if (
-    /^\{[\s\S]*"type"\s*:\s*"(chat|ask|reminder_update|reminder_cancel)"[\s\S]*\}$/i.test(
-      stripped,
-    )
-  ) {
-    const extracted = tryExtractJsonReply(stripped);
-    if (extracted) return cleanReply(extracted);
-    return "";
   }
 
   if (/^REMINDER:\s*.+\s*\|\s*.+$/i.test(stripped)) {
