@@ -284,6 +284,16 @@ function cleanReply(raw) {
   return normalizeBubbleSeparators(lines.join(" | "));
 }
 
+function todayLabel() {
+  return new Date().toLocaleDateString("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 function appendContextToSystem(
   systemContent,
   {
@@ -294,6 +304,10 @@ function appendContextToSystem(
   } = {},
 ) {
   let content = systemContent;
+
+  // Always ground "today" / "tomorrow" — without this, chat replies invent dates
+  // (e.g. "tomorrow's the 25th" when today is the 21st).
+  content += `\n\nToday's date (UTC calendar — use this for today/tomorrow/what day questions): ${todayLabel()}. "Tomorrow" means the next calendar day after that. Do not invent a different date.`;
 
   if (userName) {
     content += `\n\nThe user's name is ${userName}. You know it — never ask again, never say you don't know it. But do NOT sprinkle it into replies. Real friends almost never say each other's name in casual texting. Use it only when it genuinely lands: a warm greeting after a long gap, a moment of real care or concern, or gentle emphasis on something serious. Default: no name at all. If you catch yourself opening or ending a bubble with their name for no reason, drop it.`;
@@ -932,15 +946,7 @@ export async function getChatReplyWithSearch(
     currentCity: getCurrentCity(trackingId),
   });
 
-  const todayLabel = new Date().toLocaleDateString("en-US", {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
-
-  systemContent += `\nToday's date: ${todayLabel}.
-Search results:
+  systemContent += `\nSearch results:
 ${searchResults}
 
 Rules for this reply:
