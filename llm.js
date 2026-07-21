@@ -442,7 +442,15 @@ Never open with a bare "got it." Keep it to 2-3 short bubbles max.`;
     case "reminder_parse_failed":
       return "You couldn't figure out their reminder request. Ask them to say it again.";
     case "reminder_fire":
-      return `It's time — remind them to: "${event.title}". This is the actual reminder ping. Short and clear.`;
+      return `HARD RULE — this is a scheduled REMINDER PING, not a chat reply.
+
+Remind them about exactly this task: "${event.title}".
+- Your whole message must be about that task and nothing else.
+- Do NOT continue, reference, or answer any earlier conversation topic (gifts, watches, college, jokes, etc.).
+- Do NOT invent a new subject.
+- 1-2 short bubbles, warm and natural — like tapping someone on the shoulder about this one thing.
+Examples of the right vibe: "hey — drink water time" / "water break — go hydrate" / "ping: call mom".
+Wrong: anything about a previous chat that isn't this task.`;
     case "reminder_status":
       return `User asks about their pending reminders. Active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Tell them clearly and naturally.`;
     case "reminder_status_empty":

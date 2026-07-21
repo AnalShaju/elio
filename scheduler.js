@@ -3,7 +3,7 @@ import dotenv from "dotenv";
 import * as chrono from "chrono-node";
 import cityTimezones from "city-timezones";
 import { fromZonedTime, toZonedTime } from "date-fns-tz";
-import { claimReminder, getRecentMessages, releaseReminder, supabase } from "./supabase.js";
+import { claimReminder, releaseReminder, supabase } from "./supabase.js";
 import { composeReply, splitIntoBubbles } from "./llm.js";
 import { track } from "./lib/posthog.js";
 import { setCurrentCity } from "./lib/session.js";
@@ -964,18 +964,63 @@ function fallbackReminderText(title) {
   return `hey — reminder: ${clean} ⏰`;
 }
 
+// Reminder pings used to receive recent chat history, and the LLM would
+// continue the previous topic (e.g. Rolex gifts) instead of firing the
+// actual task ("drink water"). Gate on title keywords so a drifted reply
+// never reaches the user.
+function reminderPingMatchesTitle(text, title) {
+  const reply = String(text || "").toLowerCase();
+  const task = String(title || "").toLowerCase().trim();
+  if (!reply || !task) return false;
+
+  const stop = new Set([
+    "a",
+    "an",
+    "the",
+    "to",
+    "for",
+    "and",
+    "or",
+    "my",
+    "me",
+    "at",
+    "on",
+    "in",
+    "of",
+    "is",
+    "it",
+    "do",
+    "be",
+    "up",
+    "hey",
+    "reminder",
+    "remind",
+    "ping",
+    "time",
+  ]);
+
+  const keywords = task
+    .split(/[^a-z0-9]+/i)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 3 && !stop.has(w));
+
+  if (keywords.length === 0) {
+    // Title was too generic ("call", "go") — accept any usable ping.
+    return true;
+  }
+
+  return keywords.some((word) => reply.includes(word));
+}
+
 async function composeReminderPingText(claimed) {
   try {
-    const history = await withTimeout(
-      getRecentMessages(claimed.chat_id, 10),
-      REMINDER_CALL_TIMEOUT_MS,
-      "getRecentMessages",
-    );
+    // Intentionally NO conversation history / memories here. Passing recent
+    // chat made the model continue the prior topic instead of the reminder.
     const text = await withTimeout(
       composeReply(
         { type: "reminder_fire", title: claimed.title },
         "",
-        history,
+        [],
         [],
         null,
         null,
@@ -986,7 +1031,21 @@ async function composeReminderPingText(claimed) {
     );
 
     const bubbles = splitIntoBubbles(text);
-    if (bubbles.length > 0) return { bubbles, fromLlm: true };
+    if (
+      bubbles.length > 0 &&
+      reminderPingMatchesTitle(bubbles.join(" "), claimed.title)
+    ) {
+      return { bubbles, fromLlm: true };
+    }
+
+    if (bubbles.length > 0) {
+      console.warn(
+        "Reminder ping drifted off-title, using fallback:",
+        claimed.title,
+        "→",
+        bubbles.join(" | "),
+      );
+    }
   } catch (err) {
     console.error(
       "Reminder ping compose failed, using fallback:",
