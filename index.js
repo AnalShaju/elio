@@ -271,6 +271,44 @@ function inferCorrectedTitle(userMessage, previousTitle) {
 const PHANTOM_REMINDER_LINE =
   /\b(i(?:'ll| will)\s+(?:ping|remind)\s+you|got\s+(?:it|you|that)[,!.]*\s+i(?:'ll| will)\s+(?:ping|remind))\b/i;
 
+// Gemini keeps addressing the user by name in almost every reply ("got it,
+// Anal", "oh no, Anal, what happened") no matter what the prompt says. Real
+// friends almost never do this. The prompt asks for restraint, but the model
+// doesn't reliably obey, so we enforce it deterministically here: strip
+// vocative name usages (comma-adjacent, or "Name," leading a bubble). We only
+// touch comma-attached forms so we never mangle a real answer like
+// "you're Anal" to "what's my name".
+function stripOverusedName(reply, userName) {
+  if (!reply || !userName) return reply;
+  const name = String(userName).trim();
+  if (name.length < 2) return reply;
+
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let text = String(reply);
+
+  // "oh no, Anal, what happened" → "oh no, what happened"
+  text = text.replace(new RegExp(`,\\s*${n}\\s*,`, "gi"), ", ");
+  // "..., Anal" at end of a bubble / before | / before . ! ?
+  text = text.replace(
+    new RegExp(`,\\s*${n}\\b\\s*(?=$|\\||[.!?])`, "gi"),
+    "",
+  );
+  // "Anal, ..." leading a bubble
+  text = text.replace(new RegExp(`(^|\\|)\\s*${n}\\s*,\\s*`, "gi"), "$1 ");
+
+  text = text
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\s+\|/g, " |")
+    .replace(/\|\s+/g, "| ")
+    .replace(/\|\s*\|/g, "|")
+    .trim();
+
+  if (text !== String(reply)) {
+    console.log("Stripped overused name from reply");
+  }
+  return text;
+}
+
 function stripPhantomReminderConfirmation(reply) {
   const text = String(reply || "");
   if (!text.trim()) return reply;
@@ -987,8 +1025,9 @@ async function fetchMemories(chatId, query, userName = null) {
   }
 }
 
-async function sendBubbles(ctx, reply) {
-  const bubbles = splitIntoBubbles(reply);
+async function sendBubbles(ctx, reply, userName = null) {
+  const cleaned = stripOverusedName(reply, userName);
+  const bubbles = splitIntoBubbles(cleaned);
   if (bubbles.length === 0) return;
   await sendSequence(ctx, bubbles);
 }
@@ -1022,7 +1061,7 @@ async function sendEventReply(ctx, event, userMessage = "") {
     console.error("Mem0 save error:", err.message);
   }
 
-  await sendBubbles(ctx, reply);
+  await sendBubbles(ctx, reply, userName);
   void maybeRollConversationSummary(chatId);
 }
 
@@ -1042,7 +1081,7 @@ async function sendErrorReply(ctx, userMessage = "") {
       userName,
       chatId,
     );
-    await sendBubbles(ctx, reply);
+    await sendBubbles(ctx, reply, userName);
   } catch (sendErr) {
     console.error("Failed to send error reply:", sendErr.message);
     try {
@@ -1326,7 +1365,7 @@ async function handleUserMessage(ctx, userMessage) {
     console.error("Mem0 save error:", err.message);
   }
 
-  await sendBubbles(ctx, reply);
+  await sendBubbles(ctx, reply, userName);
   void maybeRollConversationSummary(chatId);
 }
 
