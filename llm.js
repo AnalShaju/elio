@@ -4,6 +4,7 @@ import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { track } from "./lib/posthog.js";
 import { getCurrentCity } from "./lib/session.js";
+import { getUserTimezone } from "./supabase.js";
 
 dotenv.config();
 
@@ -284,13 +285,40 @@ function cleanReply(raw) {
   return normalizeBubbleSeparators(lines.join(" | "));
 }
 
-function todayLabel() {
+function isValidIanaTimezone(tz) {
+  if (!tz || typeof tz !== "string") return false;
+  try {
+    Intl.DateTimeFormat("en-US", { timeZone: tz }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Prefer the user's saved timezone. Fall back to Asia/Kolkata (main audience)
+// rather than UTC — UTC made "current date?" wrong for evenings in India
+// (and any stale UTC label also drifted vs local calendar).
+async function resolveReplyTimezone(chatId) {
+  if (chatId) {
+    try {
+      const tz = await getUserTimezone(chatId);
+      if (isValidIanaTimezone(tz)) return tz;
+    } catch (err) {
+      console.error("Timezone lookup failed:", err.message);
+    }
+  }
+  const fallback = process.env.DEFAULT_TIMEZONE || "Asia/Kolkata";
+  return isValidIanaTimezone(fallback) ? fallback : "Asia/Kolkata";
+}
+
+function todayLabel(timezone = "Asia/Kolkata") {
+  const tz = isValidIanaTimezone(timezone) ? timezone : "Asia/Kolkata";
   return new Date().toLocaleDateString("en-US", {
     weekday: "long",
     year: "numeric",
     month: "long",
     day: "numeric",
-    timeZone: "UTC",
+    timeZone: tz,
   });
 }
 
@@ -301,13 +329,18 @@ function appendContextToSystem(
     conversationSummary = null,
     userName = null,
     currentCity = null,
+    timezone = null,
   } = {},
 ) {
   let content = systemContent;
 
-  // Always ground "today" / "tomorrow" — without this, chat replies invent dates
-  // (e.g. "tomorrow's the 25th" when today is the 21st).
-  content += `\n\nToday's date (UTC calendar — use this for today/tomorrow/what day questions): ${todayLabel()}. "Tomorrow" means the next calendar day after that. Do not invent a different date.`;
+  const tz = isValidIanaTimezone(timezone) ? timezone : "Asia/Kolkata";
+  const today = todayLabel(tz);
+
+  // HARD source of truth — models otherwise invent dates or reuse an old
+  // date from chat history (e.g. keep saying July 21 after the day rolled).
+  content += `\n\nCURRENT DATE (source of truth — timezone ${tz}): ${today}.
+When the user asks for today / current date / tomorrow / what day it is, answer ONLY from this line. Ignore any other date mentioned in chat history, memory, or summary. "Tomorrow" = the next calendar day after ${today}. Do not invent or shift the date.`;
 
   if (userName) {
     content += `\n\nThe user's name is ${userName}. You know it — never ask again, never say you don't know it. But do NOT sprinkle it into replies. Real friends almost never say each other's name in casual texting. Use it only when it genuinely lands: a warm greeting after a long gap, a moment of real care or concern, or gentle emphasis on something serious. Default: no name at all. If you catch yourself opening or ending a bubble with their name for no reason, drop it.`;
@@ -372,11 +405,13 @@ export async function getChatReply(
   userName = null,
   trackingId = null,
 ) {
+  const timezone = await resolveReplyTimezone(trackingId);
   const systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
     memories,
     conversationSummary,
     userName,
     currentCity: getCurrentCity(trackingId),
+    timezone,
   });
 
   const messages = [
@@ -498,11 +533,13 @@ export async function composeReply(
   trackingId = null,
 ) {
   let systemContent = `${SYSTEM_PROMPT}${PLAIN_TEXT_SUFFIX}\n\nSituation — write a natural reply for this (word it fresh each time, stay in character):\n${describeEvent(event)}`;
+  const timezone = await resolveReplyTimezone(trackingId);
   systemContent = appendContextToSystem(systemContent, {
     memories,
     conversationSummary,
     userName,
     currentCity: getCurrentCity(trackingId),
+    timezone,
   });
 
   const messages = [
@@ -531,11 +568,13 @@ export async function decideMessage(
   trackingId = null,
 ) {
   let systemContent = buildRoutingPrompt();
+  const timezone = await resolveReplyTimezone(trackingId);
   systemContent = appendContextToSystem(systemContent, {
     memories,
     conversationSummary,
     userName,
     currentCity: getCurrentCity(trackingId),
+    timezone,
   });
 
   const messages = [
@@ -939,11 +978,13 @@ export async function getChatReplyWithSearch(
   // this override the model often returns {"action":"search","reply":""} and
   // the user only sees the "something glitched" fallback.
   let systemContent = `${SYSTEM_PROMPT}${PLAIN_TEXT_SUFFIX}`;
+  const timezone = await resolveReplyTimezone(trackingId);
   systemContent = appendContextToSystem(systemContent, {
     memories,
     conversationSummary,
     userName,
     currentCity: getCurrentCity(trackingId),
+    timezone,
   });
 
   systemContent += `\nSearch results:
