@@ -322,6 +322,16 @@ function todayLabel(timezone = "Asia/Kolkata") {
   });
 }
 
+function nowTimeLabel(timezone = "Asia/Kolkata") {
+  const tz = isValidIanaTimezone(timezone) ? timezone : "Asia/Kolkata";
+  return new Date().toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+    timeZone: tz,
+  });
+}
+
 function appendContextToSystem(
   systemContent,
   {
@@ -336,11 +346,13 @@ function appendContextToSystem(
 
   const tz = isValidIanaTimezone(timezone) ? timezone : "Asia/Kolkata";
   const today = todayLabel(tz);
+  const nowTime = nowTimeLabel(tz);
 
-  // HARD source of truth — models otherwise invent dates or reuse an old
-  // date from chat history (e.g. keep saying July 21 after the day rolled).
+  // HARD source of truth — models otherwise invent/guess clock time or reuse
+  // an old date from chat history.
   content += `\n\nCURRENT DATE (source of truth — timezone ${tz}): ${today}.
-When the user asks for today / current date / tomorrow / what day it is, answer ONLY from this line. Ignore any other date mentioned in chat history, memory, or summary. "Tomorrow" = the next calendar day after ${today}. Do not invent or shift the date.`;
+CURRENT TIME (source of truth — timezone ${tz}): ${nowTime}.
+When the user asks for today / current date / tomorrow / what day / current time / what time is it, answer ONLY from these lines. Ignore any other date or time in chat history, memory, or summary. "Tomorrow" = the next calendar day after ${today}. Do not invent, round, or shift the clock — use the exact time above.`;
 
   if (userName) {
     content += `\n\nThe user's name is ${userName}. You know it — never ask again, never say you don't know it. But do NOT sprinkle it into replies. Real friends almost never say each other's name in casual texting. Use it only when it genuinely lands: a warm greeting after a long gap, a moment of real care or concern, or gentle emphasis on something serious. Default: no name at all. If you catch yourself opening or ending a bubble with their name for no reason, drop it.`;
