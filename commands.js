@@ -2,16 +2,56 @@ import { composio } from "./lib/composio.js";
 
 const GOOGLE_CALENDAR_TOOLKIT = "googlecalendar";
 
+// Auth config ids barely change — cache so /connect_calendar doesn't list/create
+// on every tap after the first successful resolve.
+let cachedGoogleCalendarAuthConfigId = null;
+
 async function resolveGoogleCalendarAuthConfigId() {
+  if (cachedGoogleCalendarAuthConfigId) return cachedGoogleCalendarAuthConfigId;
+
   // Prefer an explicit auth config from env if you've set one up in the
-  // Composio dashboard. Otherwise look up the first config for the toolkit.
+  // Composio dashboard.
   const fromEnv = process.env.COMPOSIO_GOOGLECALENDAR_AUTH_CONFIG_ID?.trim();
-  if (fromEnv) return fromEnv;
+  if (fromEnv) {
+    cachedGoogleCalendarAuthConfigId = fromEnv;
+    return fromEnv;
+  }
+
+  if (!composio) return null;
 
   const listed = await composio.authConfigs.list({
     toolkit: GOOGLE_CALENDAR_TOOLKIT,
   });
-  return listed.items?.[0]?.id || null;
+  const existingId = listed.items?.[0]?.id;
+  if (existingId) {
+    cachedGoogleCalendarAuthConfigId = existingId;
+    return existingId;
+  }
+
+  // Best-effort first-time setup. Many project API keys are read-only for
+  // auth_configs — in that case create fails and the user must add a Google
+  // Calendar auth config in the Composio dashboard (or set
+  // COMPOSIO_GOOGLECALENDAR_AUTH_CONFIG_ID).
+  try {
+    const created = await composio.authConfigs.create(GOOGLE_CALENDAR_TOOLKIT, {
+      type: "use_composio_managed_auth",
+      name: "Elio Google Calendar",
+    });
+    if (!created?.id) return null;
+
+    cachedGoogleCalendarAuthConfigId = created.id;
+    console.log(
+      "Created Composio-managed Google Calendar auth config:",
+      created.id,
+    );
+    return created.id;
+  } catch (err) {
+    console.error(
+      "connect_calendar: could not auto-create auth config:",
+      err.message,
+    );
+    return null;
+  }
 }
 
 export async function registerBotMenu(bot) {
@@ -44,6 +84,7 @@ export function registerCommands(bot, sendEventReply, sendErrorReply) {
   bot.command("connect_calendar", async (ctx) => {
     try {
       if (!composio) {
+        console.error("connect_calendar: COMPOSIO_API_KEY missing");
         await ctx.reply(
           "couldn't start the calendar connection, try again in a bit",
         );
@@ -55,17 +96,17 @@ export function registerCommands(bot, sendEventReply, sendErrorReply) {
       const authConfigId = await resolveGoogleCalendarAuthConfigId();
       if (!authConfigId) {
         console.error(
-          "connect_calendar: no auth config for toolkit",
-          GOOGLE_CALENDAR_TOOLKIT,
+          "connect_calendar: no Google Calendar auth config. Create one in the Composio dashboard (Auth Configs → googlecalendar → managed auth), then set COMPOSIO_GOOGLECALENDAR_AUTH_CONFIG_ID, or give this API key auth_configs write access.",
         );
         await ctx.reply(
-          "couldn't start the calendar connection, try again in a bit",
+          "calendar connect isn't set up on my side yet — try again after it's configured",
         );
         return;
       }
 
-      // Starts the OAuth/connect flow for this Telegram user + Google Calendar.
-      const connectionRequest = await composio.connectedAccounts.initiate(
+      // link() is the supported path for Composio-managed Google OAuth.
+      // initiate() is deprecated for that case and can fail on newer orgs.
+      const connectionRequest = await composio.connectedAccounts.link(
         userId,
         authConfigId,
       );
@@ -73,7 +114,7 @@ export function registerCommands(bot, sendEventReply, sendErrorReply) {
         connectionRequest.redirectUrl || connectionRequest.redirect_url;
 
       if (!link) {
-        console.error("connect_calendar: initiate returned no redirect url");
+        console.error("connect_calendar: link returned no redirect url");
         await ctx.reply(
           "couldn't start the calendar connection, try again in a bit",
         );
@@ -84,7 +125,11 @@ export function registerCommands(bot, sendEventReply, sendErrorReply) {
         `tap this link to connect your google calendar:\n${link}`,
       );
     } catch (err) {
-      console.error("connect_calendar failed:", err.message);
+      console.error(
+        "connect_calendar failed:",
+        err.message,
+        err.cause?.message || "",
+      );
       try {
         await ctx.reply(
           "couldn't start the calendar connection, try again in a bit",
