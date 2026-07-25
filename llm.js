@@ -561,17 +561,12 @@ export async function getChatReplyWithCalendar(
     tools = await fetchCalendarTools(composioUserId);
   } catch (err) {
     console.error("Composio calendar tools unavailable:", err.message);
+    return CALENDAR_TROUBLE_REPLY;
   }
 
   if (tools.length === 0) {
-    return getChatReply(
-      userMessage,
-      history,
-      memories,
-      conversationSummary,
-      userName,
-      trackingId,
-    );
+    console.error("Composio returned no Google Calendar tools");
+    return CALENDAR_TROUBLE_REPLY;
   }
 
   const timezone = await resolveReplyTimezone(trackingId);
@@ -752,8 +747,22 @@ export async function decideMessage(
   composioUserId = null,
 ) {
   // Calendar asks skip routing: routing runs in JSON mode, which can't carry
-  // tool calls, and everything else about these messages is ordinary chat.
-  if (composio && composioUserId && looksCalendarRelated(userMessage)) {
+  // tool calls. Never silently fall back to ordinary chat for these requests —
+  // that makes the model falsely claim it cannot use Calendar (or offer removed
+  // features such as reminders) when Composio is misconfigured.
+  if (looksCalendarRelated(userMessage)) {
+    if (!composio) {
+      console.error(
+        "Calendar request skipped: COMPOSIO_API_KEY is missing",
+      );
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
+    }
+
+    if (!composioUserId) {
+      console.error("Calendar request skipped: Telegram from.id is missing");
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
+    }
+
     try {
       return {
         type: "chat",
@@ -768,7 +777,8 @@ export async function decideMessage(
         ),
       };
     } catch (err) {
-      console.error("Calendar reply failed, falling back to chat:", err.message);
+      console.error("Calendar reply failed:", err.message);
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
     }
   }
 
