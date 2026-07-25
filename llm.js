@@ -454,6 +454,22 @@ const CALENDAR_NOT_CONNECTED_REPLY =
 const CALENDAR_TROUBLE_REPLY =
   "couldn't get to your calendar just now — try me again in a bit?";
 
+// Model sometimes ignores tools and invents "i can't add to calendar / i can
+// remind you" from older prompt habits. Those replies must never ship when
+// calendar tools were actually available.
+function looksLikeCalendarCapabilityRefusal(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t.trim()) return false;
+  return (
+    /can'?t (actually )?(add|put|create|access|use|reach|touch|edit|manage).{0,40}calendar/.test(
+      t,
+    ) ||
+    /don'?t (actually )?have (access to )?(.{0,20})calendar/.test(t) ||
+    /no (way to|access to).{0,40}calendar/.test(t) ||
+    (/calendar/.test(t) && /remind you/.test(t))
+  );
+}
+
 // Tool schemas barely change, and refetching them adds a round-trip before the
 // model even sees the message.
 const calendarToolCache = new Map();
@@ -578,8 +594,9 @@ export async function getChatReplyWithCalendar(
     timezone,
   });
 
-  systemContent += `\n\nGoogle Calendar:
-- You can reach the user's real google calendar. Use it when they want to add, move, cancel, or check something on it. For anything else, just talk normally.
+  systemContent += `\n\nGoogle Calendar — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
+- You CAN reach this user's real Google Calendar through the tools in this request. Use them for add / move / cancel / check.
+- Do NOT say you can't add to their calendar. Do NOT offer reminders as a substitute — reminders do not exist.
 - Work out "tomorrow", "next friday", "8pm" from the current date and time above, and always pass ${timezone} as the timezone so events land at the right local time.
 - If they don't say how long something runs, assume an hour.
 - If a detail you truly need is missing, ask for it in one short line instead of guessing.
@@ -592,10 +609,18 @@ export async function getChatReplyWithCalendar(
     { role: "user", content: userMessage },
   ];
 
+  let sawToolCall = false;
+
   for (let round = 0; round < CALENDAR_MAX_ROUNDS; round++) {
     // The last round is text-only so the model always gets a chance to phrase a
     // reply instead of looping on tool calls forever.
     const lastRound = round === CALENDAR_MAX_ROUNDS - 1;
+    // First pass: require a tool when the ask is clearly a calendar action, so
+    // the model can't dodge into "i can't add that" without trying.
+    const forceTool =
+      !sawToolCall && !lastRound && /\b(add|create|put|book|cancel|move|delete|remove|reschedul|what'?s on|whats on)\b/i.test(
+        userMessage,
+      );
     const response = await callLlm(
       messages,
       500,
@@ -604,7 +629,7 @@ export async function getChatReplyWithCalendar(
       false,
       trackingId,
       tools,
-      lastRound ? "none" : "auto",
+      lastRound ? "none" : forceTool ? "required" : "auto",
     );
     const toolCalls = response.toolCalls || [];
 
@@ -614,10 +639,15 @@ export async function getChatReplyWithCalendar(
         isUsableReply(reply) &&
         !looksTruncatedOutput(reply, response.finishReason)
       ) {
+        if (!sawToolCall && looksLikeCalendarCapabilityRefusal(reply)) {
+          return CALENDAR_TROUBLE_REPLY;
+        }
         return reply;
       }
       break;
     }
+
+    sawToolCall = true;
 
     messages.push({
       role: "assistant",
@@ -692,9 +722,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, and that you remember things about them. Give a few example things to say. Mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar (after /connect_calendar). Give a few example things to say. Mention /about and /connect_calendar. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar when connected, friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
