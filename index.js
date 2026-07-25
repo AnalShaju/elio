@@ -373,6 +373,39 @@ async function fetchMemories(chatId, query, userName = null) {
   }
 }
 
+// Drop vocative name sprinkles ("hey Anal," / ", Anal") so replies feel like a
+// real friend texting — not every bubble addressing them by name.
+function stripOverusedName(reply, userName) {
+  if (!reply || !userName) return reply;
+  const name = String(userName).trim();
+  if (name.length < 2) return reply;
+
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let text = String(reply);
+
+  // "oh no, Anal, what happened" → "oh no, what happened"
+  text = text.replace(new RegExp(`,\\s*${n}\\s*,`, "gi"), ", ");
+  // "..., Anal" at end of a bubble / before | / before . ! ?
+  text = text.replace(
+    new RegExp(`,\\s*${n}\\b\\s*(?=$|\\||[.!?])`, "gi"),
+    "",
+  );
+  // "Anal, ..." leading a bubble
+  text = text.replace(new RegExp(`(^|\\|)\\s*${n}\\s*,\\s*`, "gi"), "$1 ");
+
+  text = text
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\s+\|/g, " |")
+    .replace(/\|\s+/g, "| ")
+    .replace(/\|\s*\|/g, "|")
+    .trim();
+
+  if (text !== String(reply)) {
+    console.log("Stripped overused name from reply");
+  }
+  return text;
+}
+
 async function sendBubbles(ctx, reply, userName = null) {
   const cleaned = stripOverusedName(reply, userName);
   const bubbles = splitIntoBubbles(cleaned);
