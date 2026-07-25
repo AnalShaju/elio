@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { composio } from "./lib/composio.js";
 import { track } from "./lib/posthog.js";
 import { getCurrentCity } from "./lib/session.js";
 import { getUserTimezone } from "./supabase.js";
@@ -254,10 +255,6 @@ function cleanReply(raw) {
     return cleanReply(jsonReply);
   }
 
-  if (/^REMINDER:\s*.+\s*\|\s*.+$/i.test(stripped)) {
-    return "";
-  }
-
   // Other JSON blobs with no extractable reply.
   if (/^\{[\s\S]*\}$/.test(stripped)) {
     try {
@@ -435,6 +432,244 @@ export async function getChatReply(
   return llmReply(messages, 350, trackingId);
 }
 
+const CALENDAR_TOOLKIT = "googlecalendar";
+
+// A plain toolkit fetch returns the first 20 GOOGLECALENDAR tools alphabetically
+// — all ACL and calendar-list admin plumbing, without CREATE_EVENT. These are the
+// slugs a personal companion actually needs.
+const CALENDAR_TOOL_SLUGS = [
+  "GOOGLECALENDAR_CREATE_EVENT",
+  "GOOGLECALENDAR_QUICK_ADD",
+  "GOOGLECALENDAR_FIND_EVENT",
+  "GOOGLECALENDAR_EVENTS_LIST",
+  "GOOGLECALENDAR_UPDATE_EVENT",
+  "GOOGLECALENDAR_DELETE_EVENT",
+  "GOOGLECALENDAR_FIND_FREE_SLOTS",
+];
+const CALENDAR_TOOLS_TTL_MS = 30 * 60 * 1000;
+const CALENDAR_TOOLS_CACHE_MAX = 500;
+const CALENDAR_MAX_ROUNDS = 3;
+const CALENDAR_NOT_CONNECTED_REPLY =
+  "your google calendar isn't linked to me yet — tap /connect_calendar and i'll take it from there";
+const CALENDAR_TROUBLE_REPLY =
+  "couldn't get to your calendar just now — try me again in a bit?";
+
+// Tool schemas barely change, and refetching them adds a round-trip before the
+// model even sees the message.
+const calendarToolCache = new Map();
+
+const CALENDAR_HINTS = [
+  /\bcalendars?\b/i,
+  /\bg-?cal\b/i,
+  /\bmeetings?\b/i,
+  /\bappointments?\b/i,
+  /\bagenda\b/i,
+  /\bschedul(?:e|ed|es|ing)\b/i,
+  /\breschedul/i,
+  /\bmy events?\b/i,
+  /\b(?:add|create|put|book|cancel|move|delete|remove)\b[^.!?]{0,40}\bevents?\b/i,
+  /\bfree\s+(?:slot|slots|time)\b/i,
+  /\bam i (?:free|busy)\b/i,
+  /\bbook\s+(?:a|an|me)\b/i,
+];
+
+function looksCalendarRelated(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  return CALENDAR_HINTS.some((pattern) => pattern.test(trimmed));
+}
+
+async function fetchCalendarTools(userId) {
+  if (!composio || !userId) return [];
+
+  const key = String(userId);
+  const cached = calendarToolCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < CALENDAR_TOOLS_TTL_MS) {
+    return cached.tools;
+  }
+
+  const fetched = await composio.tools.get(key, {
+    tools: CALENDAR_TOOL_SLUGS,
+  });
+  const tools = Array.isArray(fetched) ? fetched : [];
+  // Each entry holds ~50KB of schema, so cap it rather than let it grow per user.
+  if (calendarToolCache.size >= CALENDAR_TOOLS_CACHE_MAX) {
+    calendarToolCache.clear();
+  }
+  calendarToolCache.set(key, { fetchedAt: Date.now(), tools });
+  return tools;
+}
+
+// Composio reports an unlinked calendar as the same opaque "error executing the
+// tool" as any other failure, so asking about the connection is the only reliable
+// way to tell "run /connect_calendar" apart from "google hiccuped". Only checked
+// after a tool actually fails, to keep the working path at one round-trip.
+async function hasCalendarConnection(userId) {
+  const accounts = await composio.connectedAccounts.list({
+    userIds: [String(userId)],
+    toolkitSlugs: [CALENDAR_TOOLKIT],
+    statuses: ["ACTIVE"],
+  });
+  return (accounts?.items?.length || 0) > 0;
+}
+
+function parseToolArguments(toolCall) {
+  const raw = toolCall?.function?.arguments;
+  if (!raw) return {};
+  if (typeof raw === "object") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+async function runCalendarTool(userId, toolCall) {
+  const slug = toolCall?.function?.name;
+  if (!slug) throw new Error("calendar tool call arrived with no name");
+
+  const result = await composio.tools.execute(slug, {
+    userId: String(userId),
+    arguments: parseToolArguments(toolCall),
+    // No toolkit versions are pinned for this project, so "latest" is expected.
+    dangerouslySkipVersionCheck: true,
+  });
+
+  if (result?.successful === false) {
+    throw new Error(String(result?.error || "calendar tool failed"));
+  }
+
+  return result?.data ?? {};
+}
+
+// Same chat reply as always, except the model can reach the user's real google
+// calendar through Composio first. Tool output never reaches the user directly —
+// it goes back to the model, which phrases the confirmation itself.
+export async function getChatReplyWithCalendar(
+  userMessage,
+  history = [],
+  memories = [],
+  conversationSummary = null,
+  userName = null,
+  trackingId = null,
+  // Must be Telegram ctx.from.id — same identity commands.js uses for Composio.
+  // Never pass chat.id here; in groups those diverge and calendar would bind wrong.
+  composioUserId = null,
+) {
+  let tools = [];
+  try {
+    tools = await fetchCalendarTools(composioUserId);
+  } catch (err) {
+    console.error("Composio calendar tools unavailable:", err.message);
+  }
+
+  if (tools.length === 0) {
+    return getChatReply(
+      userMessage,
+      history,
+      memories,
+      conversationSummary,
+      userName,
+      trackingId,
+    );
+  }
+
+  const timezone = await resolveReplyTimezone(trackingId);
+  let systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
+    memories,
+    conversationSummary,
+    userName,
+    currentCity: getCurrentCity(trackingId),
+    timezone,
+  });
+
+  systemContent += `\n\nGoogle Calendar:
+- You can reach the user's real google calendar. Use it when they want to add, move, cancel, or check something on it. For anything else, just talk normally.
+- Work out "tomorrow", "next friday", "8pm" from the current date and time above, and always pass ${timezone} as the timezone so events land at the right local time.
+- If they don't say how long something runs, assume an hour.
+- If a detail you truly need is missing, ask for it in one short line instead of guessing.
+- Never mention tools, functions, APIs, or JSON. Talk about the calendar the way a friend would.
+- Once something goes through, confirm what actually happened in your own voice. Never claim it worked if it didn't.`;
+
+  const messages = [
+    { role: "system", content: systemContent },
+    ...sanitizeHistory(history),
+    { role: "user", content: userMessage },
+  ];
+
+  for (let round = 0; round < CALENDAR_MAX_ROUNDS; round++) {
+    // The last round is text-only so the model always gets a chance to phrase a
+    // reply instead of looping on tool calls forever.
+    const lastRound = round === CALENDAR_MAX_ROUNDS - 1;
+    const response = await callLlm(
+      messages,
+      500,
+      0.5,
+      TIMEOUT_MS,
+      false,
+      trackingId,
+      tools,
+      lastRound ? "none" : "auto",
+    );
+    const toolCalls = response.toolCalls || [];
+
+    if (toolCalls.length === 0) {
+      const reply = cleanReply(response.content);
+      if (
+        isUsableReply(reply) &&
+        !looksTruncatedOutput(reply, response.finishReason)
+      ) {
+        return reply;
+      }
+      break;
+    }
+
+    messages.push({
+      role: "assistant",
+      content: response.content || null,
+      tool_calls: toolCalls,
+    });
+
+    for (const toolCall of toolCalls) {
+      try {
+        const data = await runCalendarTool(composioUserId, toolCall);
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify(data).slice(0, 4000),
+        });
+      } catch (err) {
+        console.error(
+          `Calendar tool ${toolCall?.function?.name} failed:`,
+          err.message,
+        );
+
+        try {
+          if (!(await hasCalendarConnection(composioUserId))) {
+            return CALENDAR_NOT_CONNECTED_REPLY;
+          }
+        } catch (checkErr) {
+          console.error(
+            "Calendar connection check failed:",
+            checkErr.message,
+          );
+        }
+
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({
+            failed: true,
+            note: "This calendar action did not go through. Tell the user it didn't work and they can try again shortly. Do not say it succeeded.",
+          }),
+        });
+      }
+    }
+  }
+
+  return CALENDAR_TROUBLE_REPLY;
+}
+
 function describeEvent(event) {
   switch (event.type) {
     case "name_unknown":
@@ -455,67 +690,6 @@ function describeEvent(event) {
       return "The user sent a file. You can't open files yet — ask them to paste the text.";
     case "error_generic":
       return "Something went wrong on your end (a technical glitch). Apologize briefly and ask them to try again. Don't be overly dramatic.";
-    case "timezone_needed":
-      return `The user wants a reminder but you don't know their timezone yet. Task: "${event.title}". Time they said: "${event.timePhrase}". Ask what city or country they're in so you get reminder times right.`;
-    case "timezone_ambiguous_city":
-      return `They gave a country with multiple timezones (${event.country}). Ask which city they're in.`;
-    case "timezone_invalid":
-      return event.hadCountryHint
-        ? "You couldn't find that city. Ask them to try again."
-        : "You couldn't find that place. Ask for a city or country name.";
-    case "timezone_saved_reminder_set":
-      return `Their timezone is now saved (${event.timezone}). You also set a reminder: "${event.title}" at ${event.when}. Confirm both naturally. Use the exact date/time in "${event.when}" — do not change today to tomorrow or vice versa. React to what the reminder is ABOUT (warm events → warmth + one curious friend question; heavy → gentle; routine → plain confirm only).`;
-    case "timezone_saved_reminder_pending":
-      return `Their timezone is now saved (${event.timezone}). You still need to clarify the reminder time (see next part). ${describeEvent(event.next)}`;
-    case "reminder_time_needed":
-      return `The user wants a reminder but only gave a day, no time. Task: "${event.title}". Ask what time that day they want to be reminded. Do NOT invent a time or confirm the reminder yet.`;
-    case "reminder_time_ambiguous":
-      return `The time "${event.timeStr}" could mean morning or night. Ask which they meant.`;
-    case "reminder_time_past":
-      return "The time they gave has already passed. Ask when they'd like the reminder instead.";
-    case "reminder_time_invalid":
-      return "You couldn't parse the time they gave. Ask them to say it again clearly.";
-    case "reminder_time_still_ambiguous":
-      return "You still aren't sure if they meant morning or night. Ask again simply.";
-    case "reminder_saved":
-      return `You set a reminder: "${event.title}" at ${event.when}. Confirm it naturally and include the exact time from "${event.when}" so they can verify — do not change the date.
-
-Also react to WHAT the reminder is about, the way a real friend would — not just a scheduling bot:
-- Happy/warm (birthday, anniversary, celebration, date, festival): genuine warmth + one curious follow-up (gift ideas, what they're planning, special food, "wish them from me"). Example vibe: "aww tell her i said happy birthday|got you for 10:44|what are you getting her"
-- Heavy (funeral, breakup, surgery, exam stress): gentle acknowledgment first, then the confirm — no curious chatter
-- Routine (gym, water, trash, call, stop working): plain confirm only — don't manufacture feeling or ask filler questions
-
-Never open with a bare "got it." Keep it to 2-3 short bubbles max.`;
-    case "reminder_save_failed":
-      return "The reminder did NOT get saved — something went wrong on your end. Tell them honestly it didn't work and to try again in a moment. Do NOT say 'all set' or 'i'll ping you'.";
-    case "reminder_update_failed":
-      return "They asked to change or bump their reminder (e.g. to 'now' or a new time), but nothing actually updated — either there's no pending reminder to change, or the time they gave couldn't be understood. Tell them honestly it didn't work and ask them to give a clear day/time. Do NOT say it's done, sent, or confirm any change.";
-    case "reminder_cancelled":
-      return `You cancelled their reminder: "${event.title}". Confirm it's gone — brief and natural. Do NOT set a new reminder.`;
-    case "reminder_cancelled_multi":
-      return `You cancelled these reminders: ${event.titles.map((t) => `"${t}"`).join(", ")}. Confirm they're all gone — brief and natural. Only mention these exact ones. Do NOT set any new reminder.`;
-    case "reminder_cancel_none":
-      return "They asked to cancel a reminder but you don't have a matching active one. Tell them naturally — nothing to cancel.";
-    case "reminder_cancel_ambiguous":
-      return `They want to cancel a reminder but have several active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Ask which one to cancel — do NOT guess or cancel any.`;
-    case "reminder_cancel_failed":
-      return "They asked to cancel a reminder but something went wrong on your end and it did NOT get cancelled. Tell them honestly it didn't work and to try again in a moment. Do NOT say it's cancelled.";
-    case "reminder_parse_failed":
-      return "You couldn't figure out their reminder request. Ask them to say it again.";
-    case "reminder_fire":
-      return `HARD RULE — this is a scheduled REMINDER PING, not a chat reply.
-
-Remind them about exactly this task: "${event.title}".
-- Your whole message must be about that task and nothing else.
-- Do NOT continue, reference, or answer any earlier conversation topic (gifts, watches, college, jokes, etc.).
-- Do NOT invent a new subject.
-- 1-2 short bubbles, warm and natural — like tapping someone on the shoulder about this one thing.
-Examples of the right vibe: "hey — drink water time" / "water break — go hydrate" / "ping: call mom".
-Wrong: anything about a previous chat that isn't this task.`;
-    case "reminder_status":
-      return `User asks about their pending reminders. Active: ${event.items.map((i) => `"${i.title}" at ${i.when}`).join("; ")}. Tell them clearly and naturally.`;
-    case "reminder_status_empty":
-      return "User asks about reminders but they have none pending. Tell them naturally.";
     case "search_location_needed":
       return `User wants live info (${event.topic || "weather"}) but didn't say which city or place. Ask which city — one short line, naturally. Do NOT pretend you looked it up.`;
     case "search_failed":
@@ -523,13 +697,9 @@ Wrong: anything about a previous chat that isn't this task.`;
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, reminders (with a specific time), web search for live info, and that you remember things about them. Give a few example things to say. Mention /about.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, and that you remember things about them. Give a few example things to say. Mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention reminders, memory, search, friendly tone. Note you're in beta.";
-    case "pending_timezone_retry":
-      return "You're still waiting for their city or country for timezone. Ask again naturally.";
-    case "pending_reminder_retry":
-      return "You're still waiting for them to clarify the reminder time. Ask again naturally.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
@@ -578,7 +748,30 @@ export async function decideMessage(
   conversationSummary = null,
   userName = null,
   trackingId = null,
+  // Telegram user id (ctx.from.id). Used only for Composio — not chat.id.
+  composioUserId = null,
 ) {
+  // Calendar asks skip routing: routing runs in JSON mode, which can't carry
+  // tool calls, and everything else about these messages is ordinary chat.
+  if (composio && composioUserId && looksCalendarRelated(userMessage)) {
+    try {
+      return {
+        type: "chat",
+        reply: await getChatReplyWithCalendar(
+          userMessage,
+          history,
+          memories,
+          conversationSummary,
+          userName,
+          trackingId,
+          composioUserId,
+        ),
+      };
+    } catch (err) {
+      console.error("Calendar reply failed, falling back to chat:", err.message);
+    }
+  }
+
   let systemContent = buildRoutingPrompt();
   const timezone = await resolveReplyTimezone(trackingId);
   systemContent = appendContextToSystem(systemContent, {
@@ -619,8 +812,9 @@ export async function decideMessage(
   }
 
   if (
-    decision.type === "reminder" &&
-    (decision.invalid || !hasSpecificTimePhrase(decision.time_phrase))
+    decision.type === "reminder" ||
+    decision.type === "reminder_cancel" ||
+    decision.type === "reminder_update"
   ) {
     return chatDecision(
       userMessage,
@@ -633,35 +827,6 @@ export async function decideMessage(
   }
 
   return decision;
-}
-
-function hasSpecificTimePhrase(phrase) {
-  if (!phrase?.trim()) return false;
-
-  const p = phrase.trim().toLowerCase();
-
-  if (
-    /\b(in\s+\d+|tomorrow|tonight|today|next\s+\w+|this\s+(morning|evening|afternoon|week|month))\b/.test(
-      p,
-    )
-  ) {
-    return true;
-  }
-
-  if (/\b(morning|night|evening|noon|midnight)\b/.test(p)) return true;
-  if (
-    /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(p)
-  ) {
-    return true;
-  }
-  if (/\bnight before\b/.test(p)) return true;
-  if (/\d{1,2}(:\d{2})?\s*(am|pm)\b/.test(p)) return true;
-  if (/\d{1,2}(am|pm)\b/.test(p)) return true;
-
-  // Bare clock times — 9:59, 8:9, 8;09, or hour-only 8.
-  if (/\b\d{1,2}(?:[:;,.\u00B7]\d{1,2})?\b/.test(p)) return true;
-
-  return false;
 }
 
 async function chatDecision(
@@ -691,11 +856,7 @@ For chat and ask: write the "reply" field using the full personality defined bel
 
 chat → {"type":"chat","reply":"..."}
 ask → {"type":"ask","reply":"..."} (one question only, same full personality)
-multi → {"type":"multi","actions":[...]} — user combines TWO OR MORE requests in one message. Each item in actions is a full reminder/search/chat/ask object (same shapes as above). Process in order. Use when they ask for a reminder AND something else (weather, a question, etc.) in the same message.
-reminder → {"type":"reminder","title":"task only","time_phrase":"user's time words exactly"} — NO reply field. Backend saves the reminder and generates confirmation.
-reminder_update → {"type":"reminder_update","title":"task only","time_phrase":"optional — only when user fixes the date or time (e.g. today vs tomorrow)","reply":"..."} — user is fixing a reminder they JUST set. Use time_phrase when they correct when (today/tomorrow/time). Title-only fixes (mom→dad) omit time_phrase. Include reply confirming the change.
-reminder_cancel → {"type":"reminder_cancel","title":"task to cancel","reply":"..."} — user explicitly wants to DROP a reminder they already have (today, tomorrow, any future time). Works in ANY language — you must detect cancel/forget intent yourself. ALWAYS put the task in "title": read it from what they said or from the conversation (e.g. they just set "call mom" then say "cancel it" → title is "call mom"). Backend only cancels when title matches an active reminder, or when they have exactly one active reminder and say "cancel it". Do NOT use reminder_update.
-Cancel MULTIPLE / ALL: if they say "cancel both", "cancel all", "cancel the reminders", or (after you asked which one) reply "both"/"all", still use reminder_cancel and set "title" to "" (empty). The backend cancels every active reminder and writes the confirmation — keep your "reply" generic ("done, cleared those for you") and do NOT list specific tasks, since the backend decides exactly which were removed.
+multi → {"type":"multi","actions":[...]} — user combines TWO OR MORE requests in one message. Each item in actions is a full search/chat/ask object (same shapes as above). Process in order.
 search → {"type":"search","query":"..."} (live info only: weather, news, scores, prices)
 
 Weather/live info WITHOUT a city or place → chat, ask which city naturally. Do NOT use search until you have a location.
@@ -708,38 +869,20 @@ Location priority for "here" / "my city" / "my area" / vague location words in s
 3. If both are absent, chat-route and ask which city — never guess from stored memories.
 Stored memories or the compressed summary about a city are ONLY a fallback when the current conversation says nothing about location. A city in stored memory that CONFLICTS with the current-city fact must be ignored.
 
-Scheduled ping detection — use reminder type for ANY phrasing where the user wants a ping at a specific time. Examples (all → reminder, NOT chat):
-- "remind me at 9:22 to call mom"
-- "at 5pm call dad"
-- "ping me in 20 min about the meeting"
-- "don't let me forget to take meds at 8am"
-- "9:22 call mom" / "tomorrow at 9 call john"
+There is NO reminder / scheduled-ping feature. If the user asks to be reminded or pinged later, reply as chat — be honest that you can't set reminders, and offer to help another way (talk it through, search something, remember a preference). Never invent a confirmation that a reminder was set.
 
-Reminder with a day/relative date but NO clock time ("remind me tomorrow to send the audit", "remind me friday to pay rent", "remind me tonight to call") → STILL a reminder. Set time_phrase to the day words exactly ("tomorrow", "friday", "tonight"). The backend then asks the user for the exact time — do NOT reply "noted"/"okay" in chat and do NOT invent a time.
-
-NOT a reminder (use chat): a task with NO time AND NO day at all — "i need to finish my assignment", "don't forget about X" with no when.
-"remind me to call mom" with no time and no day at all — chat, ask when.
 Multi-intent examples:
-- "remind me to pay rent on Friday and what's the weather that day" → {"type":"multi","actions":[{"type":"reminder","title":"pay rent","time_phrase":"Friday"},{"type":"chat","reply":"..."}]} — use chat for weather too far out or general; use search only for live near-term forecast with a place.
-- "flying to Bangalore next Friday, remind me the night before to pack, what's the weather usually like there" → {"type":"multi","actions":[{"type":"reminder","title":"pack","time_phrase":"night before next Friday"},{"type":"chat","reply":"..."}]} — typical climate = chat; include city from their message.
-reminder_update: user corrects a reminder from the last few messages — NOT a brand-new reminder.
-reminder_cancel: user explicitly withdraws a reminder — NOT a title change, NOT a new reminder. Detect cancel/forget intent in whatever language they use. Extract which task into "title" from their words or recent messages.
+- "what's the weather in Bangalore and also how's your day" → {"type":"multi","actions":[{"type":"search","query":"weather Bangalore"},{"type":"chat","reply":"..."}]}
 
-CRITICAL — never fake a reminder in chat:
-- If the user wants a ping, you MUST output type "reminder" — even when they gave a day but no clock time (route it with time_phrase set to the day). NEVER output type "chat" with "noted", "done, i'll ping you", "got it, i'll remind you", etc. — that does NOT save the reminder.
-- The confirmation message is sent by the backend after save. Your job in routing is only to classify and extract title + time_phrase.
-
-Priority: reminder_cancel > reminder_update > multi > reminder > search > chat. Greetings = chat, not ask.
-If they set a reminder then immediately say to cancel/forget it (even in one debounced message with newlines), use reminder_cancel with the task in "title" — not reminder or reminder_update.
-Never cancel unless the user clearly wants to — normal chat about future plans is NOT reminder_cancel.
+Priority: multi > search > chat. Greetings = chat, not ask.
 
 Low-effort acknowledgments (any short flat reply — k, ok, hmm, mm, yeah, yha, lol, 👍, etc.) → chat, NEVER ask. They're not asking you anything. Reply in 1–5 words when you can; one short sentence max. No follow-up questions unless the thread is clearly mid-conversation and stuck. No paragraphs, no recap, no "anything else?" — match their energy.
 
 CRITICAL — routing format overrides the "reply with message text only" rule in personality:
 - Your entire response must be ONE valid JSON object. No plain text outside JSON.
-- Put elio's personality in the "reply" field for chat/ask/reminder_update/reminder_cancel only — never output {} or an empty object.
+- Put elio's personality in the "reply" field for chat/ask only — never output {} or an empty object.
 - Example chat: {"type":"chat","reply":"hey | what's up"}
-- Example reminder: {"type":"reminder","title":"call mom","time_phrase":"9:22"}`;
+- Example search: {"type":"search","query":"weather Bangalore today"}`;
 
 function buildRoutingPrompt() {
   return `${ROUTING_RULES}\n\n---\n\nPersonality — use all of this for the "reply" field in chat/ask JSON:\n\n${SYSTEM_PROMPT}`;
@@ -757,26 +900,17 @@ function normalizeAction(parsed) {
   if (!parsed.type && parsed.action) {
     const action = String(parsed.action).trim().toLowerCase();
     const mapped =
-      action === "remind"
-        ? "reminder"
+      action === "remind" ||
+      action === "reminder" ||
+      action === "reminder_cancel" ||
+      action === "reminder_update"
+        ? "chat"
         : action === "ask_clarification"
           ? "ask"
           : action === "memory_save"
             ? "chat"
             : action;
     parsed = { ...parsed, type: mapped };
-    if (mapped === "reminder") {
-      parsed.title =
-        parsed.title ||
-        parsed.reminder_topic ||
-        parsed.metadata?.reminder_topic ||
-        "";
-      parsed.time_phrase =
-        parsed.time_phrase ||
-        parsed.reminder_time ||
-        parsed.metadata?.reminder_time ||
-        "";
-    }
     if (mapped === "search") {
       parsed.query =
         parsed.query ||
@@ -795,55 +929,18 @@ function normalizeAction(parsed) {
   }
 
   if (parsed.type === "chat") {
-    const reminderInReply = String(
-      parsed.reply || parsed.response || "",
-    ).match(/REMINDER:\s*(.+?)\s*\|\s*(.+)/i);
-    if (reminderInReply) {
-      return {
-        type: "reminder",
-        title: reminderInReply[1].trim(),
-        time_phrase: reminderInReply[2].trim(),
-      };
-    }
-
     const reply = chatReplyFromParsed(parsed);
     if (!reply || isBareJsonShell(reply)) return null;
     return { type: "chat", reply };
   }
 
-  if (parsed.type === "reminder") {
-    const title = String(parsed.title || "").trim();
-    const timePhrase = String(
-      parsed.time_phrase || parsed.timePhrase || "",
-    ).trim();
-
-    if (!title || !timePhrase) {
-      return { type: "reminder", invalid: true };
-    }
-
-    return { type: "reminder", title, time_phrase: timePhrase };
-  }
-
-  if (parsed.type === "reminder_cancel") {
-    const title = String(parsed.title || "").trim() || null;
-    const reply = chatReplyFromParsed(parsed);
-    return { type: "reminder_cancel", title, reply: reply || null };
-  }
-
-  if (parsed.type === "reminder_update") {
-    const title = String(parsed.title || "").trim();
-    if (!title) return null;
-
-    const timePhrase = String(
-      parsed.time_phrase || parsed.timePhrase || "",
-    ).trim();
-    const reply = chatReplyFromParsed(parsed);
-    return {
-      type: "reminder_update",
-      title,
-      time_phrase: timePhrase || null,
-      reply: reply || null,
-    };
+  // Legacy reminder types from older prompts — drop so multi/chat can recover.
+  if (
+    parsed.type === "reminder" ||
+    parsed.type === "reminder_cancel" ||
+    parsed.type === "reminder_update"
+  ) {
+    return null;
   }
 
   if (parsed.type === "search" && parsed.query) {
@@ -854,15 +951,6 @@ function normalizeAction(parsed) {
 }
 
 function normalizeDecision(raw) {
-  const reminderMatch = raw.match(/REMINDER:\s*(.+?)\s*\|\s*(.+)/i);
-  if (reminderMatch) {
-    return {
-      type: "reminder",
-      title: reminderMatch[1].trim(),
-      time_phrase: reminderMatch[2].trim(),
-    };
-  }
-
   if (isBareJsonShell(raw)) {
     return { type: "needs_compose" };
   }
@@ -877,26 +965,17 @@ function normalizeDecision(raw) {
   if (parsed && !parsed.type && parsed.action) {
     const action = String(parsed.action).trim().toLowerCase();
     const mapped =
-      action === "remind"
-        ? "reminder"
+      action === "remind" ||
+      action === "reminder" ||
+      action === "reminder_cancel" ||
+      action === "reminder_update"
+        ? "chat"
         : action === "ask_clarification"
           ? "ask"
           : action === "memory_save"
             ? "chat"
             : action;
     parsed.type = mapped;
-    if (mapped === "reminder") {
-      parsed.title =
-        parsed.title ||
-        parsed.reminder_topic ||
-        parsed.metadata?.reminder_topic ||
-        "";
-      parsed.time_phrase =
-        parsed.time_phrase ||
-        parsed.reminder_time ||
-        parsed.metadata?.reminder_time ||
-        "";
-    }
     if (mapped === "search") {
       parsed.query =
         parsed.query ||
@@ -1062,6 +1141,8 @@ async function callLlm(
   timeoutMs = TIMEOUT_MS,
   jsonMode = false,
   trackingId = null,
+  tools = null,
+  toolChoice = "auto",
 ) {
   const apiKey = process.env.OPENROUTER_API_KEY;
 
@@ -1078,6 +1159,11 @@ async function callLlm(
 
   if (jsonMode) {
     payload.response_format = { type: "json_object" };
+  }
+
+  if (tools?.length) {
+    payload.tools = tools;
+    payload.tool_choice = toolChoice;
   }
 
   const body = JSON.stringify(payload);
@@ -1126,6 +1212,7 @@ async function callLlm(
 
       return {
         content: message?.content || "",
+        toolCalls: message?.tool_calls || [],
         finishReason: data.choices?.[0]?.finish_reason || null,
       };
     }

@@ -143,3 +143,12 @@ export async function replyWithSearch(
     trackingId,
   );
 }
+
+export function looksLikePlaceAnswer(text) {
+  const t = String(text || "").trim();
+  if (t.length < 2 || t.length > 50) return false;
+  if (/[?]/.test(t)) return false;
+  if (/^d+$/.test(t)) return false;
+  if (/(when|what|why|how|who|where)/i.test(t)) return false;
+  return true;
+}
