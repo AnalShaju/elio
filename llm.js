@@ -540,22 +540,136 @@ function parseToolArguments(toolCall) {
   }
 }
 
-async function runCalendarTool(userId, toolCall) {
+// Composio strips timezone offsets from datetimes and falls back to UTC when
+// timezone is omitted — so "5pm" without Asia/Kolkata lands 5.5h off and looks
+// "missing" when the user checks their local calendar.
+function normalizeCalendarToolArguments(slug, args, timezone) {
+  const out = { ...(args && typeof args === "object" ? args : {}) };
+  const tz = isValidIanaTimezone(timezone) ? timezone : "Asia/Kolkata";
+  const mutating =
+    /CREATE_EVENT|QUICK_ADD|UPDATE_EVENT|PATCH_EVENT|DELETE_EVENT|FIND_EVENT|EVENTS_LIST|FIND_FREE_SLOTS/i.test(
+      String(slug || ""),
+    );
+
+  if (mutating && !out.calendar_id && !out.calendarId) {
+    out.calendar_id = "primary";
+  }
+
+  if (/CREATE_EVENT|UPDATE_EVENT|PATCH_EVENT|QUICK_ADD/i.test(String(slug || ""))) {
+    if (!out.timezone) out.timezone = tz;
+    // Meet links often fail on personal Gmail and can abort the whole create.
+    if (out.create_meeting_room === undefined) out.create_meeting_room = false;
+
+    if (
+      /CREATE_EVENT/i.test(String(slug || "")) &&
+      out.start_datetime &&
+      !out.end_datetime &&
+      out.event_duration_hour == null &&
+      out.event_duration_minutes == null
+    ) {
+      out.event_duration_hour = 1;
+      out.event_duration_minutes = 0;
+    }
+
+    // Strip Z / offsets — Composio wants naive local time + separate timezone.
+    for (const key of ["start_datetime", "end_datetime"]) {
+      if (typeof out[key] === "string") {
+        out[key] = out[key]
+          .replace(/\.\d{1,3}/, "")
+          .replace(/(Z|[+-]\d{2}:?\d{2})$/i, "");
+      }
+    }
+  }
+
+  return out;
+}
+
+async function resolveCalendarConnectedAccountId(userId) {
+  const accounts = await composio.connectedAccounts.list({
+    userIds: [String(userId)],
+    toolkitSlugs: [CALENDAR_TOOLKIT],
+    statuses: ["ACTIVE"],
+  });
+  return accounts?.items?.[0]?.id || null;
+}
+
+async function runCalendarTool(userId, toolCall, timezone = null) {
   const slug = toolCall?.function?.name;
   if (!slug) throw new Error("calendar tool call arrived with no name");
 
-  const result = await composio.tools.execute(slug, {
+  const args = normalizeCalendarToolArguments(
+    slug,
+    parseToolArguments(toolCall),
+    timezone,
+  );
+
+  const executeBody = {
     userId: String(userId),
-    arguments: parseToolArguments(toolCall),
+    arguments: args,
     // No toolkit versions are pinned for this project, so "latest" is expected.
     dangerouslySkipVersionCheck: true,
-  });
+  };
+
+  // Pin the exact OAuth connection for this Telegram user when we can resolve
+  // it — avoids silent "no account / wrong account" executes.
+  try {
+    const connectedAccountId = await resolveCalendarConnectedAccountId(userId);
+    if (connectedAccountId) {
+      executeBody.connectedAccountId = connectedAccountId;
+    }
+  } catch (err) {
+    console.error("Calendar connected-account resolve failed:", err.message);
+  }
+
+  console.log(
+    "Calendar execute:",
+    slug,
+    "userId=",
+    userId,
+    "args=",
+    JSON.stringify({
+      summary: args.summary,
+      start_datetime: args.start_datetime,
+      end_datetime: args.end_datetime,
+      timezone: args.timezone,
+      calendar_id: args.calendar_id,
+      event_duration_hour: args.event_duration_hour,
+      event_duration_minutes: args.event_duration_minutes,
+    }),
+  );
+
+  const result = await composio.tools.execute(slug, executeBody);
 
   if (result?.successful === false) {
     throw new Error(String(result?.error || "calendar tool failed"));
   }
 
-  return result?.data ?? {};
+  const data = result?.data ?? {};
+
+  // CREATE/UPDATE should return an event id or link — otherwise don't let the
+  // model claim it landed on the calendar.
+  if (/CREATE_EVENT|UPDATE_EVENT|QUICK_ADD/i.test(slug)) {
+    const eventId =
+      data.id ||
+      data.event_id ||
+      data.eventId ||
+      data.response_data?.id ||
+      data.response?.id;
+    const htmlLink =
+      data.htmlLink ||
+      data.html_link ||
+      data.response_data?.htmlLink ||
+      data.response?.htmlLink;
+    if (!eventId && !htmlLink) {
+      console.error(
+        "Calendar mutate returned no event id/link:",
+        JSON.stringify(data).slice(0, 500),
+      );
+      throw new Error("calendar tool returned no event confirmation");
+    }
+  }
+
+  return data;
 }
 
 // Same chat reply as always, except the model can reach the user's real google
@@ -597,11 +711,11 @@ export async function getChatReplyWithCalendar(
   systemContent += `\n\nGoogle Calendar — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Calendar through the tools in this request. Use them for add / move / cancel / check.
 - Do NOT say you can't add to their calendar. Do NOT offer reminders as a substitute — reminders do not exist.
-- Work out "tomorrow", "next friday", "8pm" from the current date and time above, and always pass ${timezone} as the timezone so events land at the right local time.
-- If they don't say how long something runs, assume an hour.
+- Work out "tomorrow", "next friday", "8pm" from the current date and time above.
+- For CREATE/UPDATE always send: timezone="${timezone}", calendar_id="primary", create_meeting_room=false, and start_datetime as naive local ISO like 2026-07-27T17:00:00 (no Z, no offset). If duration is missing, use event_duration_hour=1.
 - If a detail you truly need is missing, ask for it in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about the calendar the way a friend would.
-- Once something goes through, confirm what actually happened in your own voice. Never claim it worked if it didn't.`;
+- Only confirm after a tool result shows a real event id/link. Never claim it worked if the tool failed.`;
 
   const messages = [
     { role: "system", content: systemContent },
@@ -657,7 +771,7 @@ export async function getChatReplyWithCalendar(
 
     for (const toolCall of toolCalls) {
       try {
-        const data = await runCalendarTool(composioUserId, toolCall);
+        const data = await runCalendarTool(composioUserId, toolCall, timezone);
         messages.push({
           role: "tool",
           tool_call_id: toolCall.id,
