@@ -461,12 +461,13 @@ function looksLikeCalendarCapabilityRefusal(text) {
   const t = String(text || "").toLowerCase();
   if (!t.trim()) return false;
   return (
-    /can'?t (actually )?(add|put|create|access|use|reach|touch|edit|manage).{0,40}calendar/.test(
+    /can'?t (actually )?(add|put|create|access|use|reach|touch|edit|manage|see|check|read|view|list|open).{0,40}calen/.test(
       t,
     ) ||
-    /don'?t (actually )?have (access to )?(.{0,20})calendar/.test(t) ||
-    /no (way to|access to).{0,40}calendar/.test(t) ||
-    (/calendar/.test(t) && /remind you/.test(t))
+    /don'?t (actually )?have (access to )?(.{0,20})calen/.test(t) ||
+    /no (way to|access to).{0,40}calen/.test(t) ||
+    (/calen/.test(t) && /remind you/.test(t)) ||
+    (/calen/.test(t) && /check .{0,20}(app|directly)/.test(t))
   );
 }
 
@@ -475,7 +476,9 @@ function looksLikeCalendarCapabilityRefusal(text) {
 const calendarToolCache = new Map();
 
 const CALENDAR_HINTS = [
-  /\bcalendars?\b/i,
+  // Include the common "calender" misspelling — otherwise those asks skip tools
+  // and the model invents "i can't see your calendar".
+  /\bcalen[dt]ars?\b/i,
   /\bg-?cal\b/i,
   /\bmeetings?\b/i,
   /\bappointments?\b/i,
@@ -487,12 +490,30 @@ const CALENDAR_HINTS = [
   /\bfree\s+(?:slot|slots|time)\b/i,
   /\bam i (?:free|busy)\b/i,
   /\bbook\s+(?:a|an|me)\b/i,
+  /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:calen|agenda|schedule)/i,
+  /\b(?:show|list|check|see)\b.{0,30}\b(?:calen|agenda|schedule|events?)\b/i,
 ];
 
 function looksCalendarRelated(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
   return CALENDAR_HINTS.some((pattern) => pattern.test(trimmed));
+}
+
+function wantsCalendarTool(text) {
+  const t = String(text || "");
+  return (
+    /\b(add|create|put|book|cancel|move|delete|remove|reschedul)\b/i.test(t) ||
+    /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:calen|agenda|schedule)/i.test(
+      t,
+    ) ||
+    /\b(?:show|list|check|see)\b.{0,30}\b(?:calen|agenda|schedule|events?)\b/i.test(
+      t,
+    ) ||
+    /\b(?:what'?s on|whats on)\b/i.test(t) ||
+    /\bfree\s+(?:slot|slots|time)\b/i.test(t) ||
+    /\bam i (?:free|busy)\b/i.test(t)
+  );
 }
 
 async function fetchCalendarTools(userId) {
@@ -515,6 +536,9 @@ async function fetchCalendarTools(userId) {
   calendarToolCache.set(key, { fetchedAt: Date.now(), tools });
   return tools;
 }
+
+// Temporary export for tmp-calendar-tools-test.js — remove after verifying.
+export { CALENDAR_TOOL_SLUGS, fetchCalendarTools };
 
 // Composio reports an unlinked calendar as the same opaque "error executing the
 // tool" as any other failure, so asking about the connection is the only reliable
@@ -710,7 +734,8 @@ export async function getChatReplyWithCalendar(
 
   systemContent += `\n\nGoogle Calendar — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Calendar through the tools in this request. Use them for add / move / cancel / check.
-- Do NOT say you can't add to their calendar. Do NOT offer reminders as a substitute — reminders do not exist.
+- Do NOT say you can't add to their calendar. Do NOT say you can't see their events. Do NOT tell them to open the calendar app instead. Do NOT offer reminders as a substitute — reminders do not exist.
+- To answer "what's on my calendar" / "what are in my calendar", call GOOGLECALENDAR_EVENTS_LIST or GOOGLECALENDAR_FIND_EVENT and summarize the real results.
 - Work out "tomorrow", "next friday", "8pm" from the current date and time above.
 - For CREATE/UPDATE always send: timezone="${timezone}", calendar_id="primary", create_meeting_room=false, and start_datetime as naive local ISO like 2026-07-27T17:00:00 (no Z, no offset). If duration is missing, use event_duration_hour=1.
 - If a detail you truly need is missing, ask for it in one short line instead of guessing.
@@ -732,9 +757,7 @@ export async function getChatReplyWithCalendar(
     // First pass: require a tool when the ask is clearly a calendar action, so
     // the model can't dodge into "i can't add that" without trying.
     const forceTool =
-      !sawToolCall && !lastRound && /\b(add|create|put|book|cancel|move|delete|remove|reschedul|what'?s on|whats on)\b/i.test(
-        userMessage,
-      );
+      !sawToolCall && !lastRound && wantsCalendarTool(userMessage);
     const response = await callLlm(
       messages,
       500,
