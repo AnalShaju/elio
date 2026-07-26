@@ -436,13 +436,19 @@ function looksLikeCalendarConnectAck(text) {
 }
 
 async function sendCalendarConnectLink(ctx, link) {
+  // One message + button under the chat — no menu hunt, no raw URL preview card.
   await ctx.reply(
-    "your google calendar isn't linked yet — tap the link below to connect, and i'll finish what you asked right after",
+    "your google calendar isn't linked yet — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Connect Google Calendar", url: link }],
+        ],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
   );
-  await ctx.reply(link, {
-    disable_web_page_preview: true,
-    link_preview_options: { is_disabled: true },
-  });
 }
 
 async function resumePendingCalendarAfterConnect(
@@ -530,8 +536,28 @@ async function handleCalendarNeedsConnect(
   }
 
   if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingCalendarIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithCalendar(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+      } catch (err) {
+        console.error("Calendar after already-connected failed:", err.message);
+      }
+    }
     const fallback =
-      "couldn't start the calendar connection — open Connect calendar from the menu and try again";
+      "couldn't start the calendar connection — try again in a bit";
     await sendBubbles(ctx, fallback, userName);
     return fallback;
   }
@@ -547,7 +573,7 @@ async function handleCalendarNeedsConnect(
     userName,
   });
 
-  return "your google calendar isn't linked yet — tap the link below to connect, and i'll finish what you asked right after";
+  return "your google calendar isn't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
 async function sendEventReply(ctx, event, userMessage = "") {
@@ -816,10 +842,10 @@ async function handleUserMessage(ctx, userMessage) {
     console.error("Mem0 save error:", err.message);
   }
 
-  // Connect flow already sent its own messages (text + link).
+  // Connect flow already sent its own message + button.
   if (
     typeof reply === "string" &&
-    reply.includes("tap the link below to connect")
+    reply.includes("tap Connect below")
   ) {
     // Still save history above; skip duplicate send.
   } else {

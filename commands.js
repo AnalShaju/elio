@@ -33,6 +33,14 @@ export function registerCommands(bot, sendEventReply, sendErrorReply, onCalendar
     try {
       const userId = String(ctx.from.id);
       const started = await startGoogleCalendarConnect(userId);
+      if (started?.alreadyConnected) {
+        await ctx.reply("you're already linked — just tell me what to add");
+        if (typeof onCalendarConnect === "function") {
+          void onCalendarConnect(ctx, started);
+        }
+        return;
+      }
+
       if (!started?.link) {
         console.error("connect_calendar: could not start OAuth link");
         await ctx.reply(
@@ -41,15 +49,19 @@ export function registerCommands(bot, sendEventReply, sendErrorReply, onCalendar
         return;
       }
 
-      // Two messages: plain copy, then the URL with previews off so Telegram
-      // doesn't blow up a huge Composio card.
+      // Button under the chat — no menu, no giant Composio preview card.
       await ctx.reply(
-        "tap the link below to connect your google calendar — once you're done, come back here and i'll finish what you asked",
+        "tap Connect below to link your google calendar — once you're done, i'll finish what you asked",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "Connect Google Calendar", url: started.link }],
+            ],
+          },
+          disable_web_page_preview: true,
+          link_preview_options: { is_disabled: true },
+        },
       );
-      await ctx.reply(started.link, {
-        disable_web_page_preview: true,
-        link_preview_options: { is_disabled: true },
-      });
 
       if (typeof onCalendarConnect === "function") {
         void onCalendarConnect(ctx, started);

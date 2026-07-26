@@ -466,7 +466,10 @@ function looksLikeCalendarCapabilityRefusal(text) {
     /don'?t (actually )?have (access to )?(.{0,20})calen/.test(t) ||
     /no (way to|access to).{0,40}calen/.test(t) ||
     (/calen/.test(t) && /remind you/.test(t)) ||
-    (/calen/.test(t) && /check .{0,20}(app|directly)/.test(t))
+    (/calen/.test(t) && /check .{0,20}(app|directly)/.test(t)) ||
+    /connect (your )?google calendar first/.test(t) ||
+    /do that from the menu/.test(t) ||
+    /from the (bot )?menu/.test(t)
   );
 }
 
@@ -475,17 +478,18 @@ function looksLikeCalendarCapabilityRefusal(text) {
 const calendarToolCache = new Map();
 
 const CALENDAR_HINTS = [
-  // Include the common "calender" misspelling — otherwise those asks skip tools
-  // and the model invents "i can't see your calendar".
-  /\bcalen[dt]ars?\b/i,
+  // calendar + common misspelling "calender" / plurals
+  /\bcalend[ae]rs?\b/i,
   /\bg-?cal\b/i,
   /\bmeetings?\b/i,
-  /\bappointments?\b/i,
+  // appointment + typo "appoinment"
+  /\bappoin\w*ments?\b/i,
   /\bagenda\b/i,
   /\bschedul(?:e|ed|es|ing)\b/i,
   /\breschedul/i,
   /\bmy events?\b/i,
   /\b(?:add|create|put|book|cancel|move|delete|remove)\b[^.!?]{0,40}\bevents?\b/i,
+  /\b(?:add|put|book|create).{0,80}\bcalend/i,
   /\bfree\s+(?:slot|slots|time)\b/i,
   /\bam i (?:free|busy)\b/i,
   /\bbook\s+(?:a|an|me)\b/i,
@@ -856,9 +860,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Tell them they can use Connect calendar from the bot menu (or you'll send a connect link when they ask to add something). Example asks: \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Say if calendar isn't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar (connect from the menu), friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
