@@ -2,12 +2,24 @@ import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
 import { track, shutdownAnalytics } from "./lib/posthog.js";
-import { getCurrentCity, setCurrentCity } from "./lib/session.js";
+import {
+  getCurrentCity,
+  setCurrentCity,
+  getPendingCalendarIntent,
+  setPendingCalendarIntent,
+  clearPendingCalendarIntent,
+} from "./lib/session.js";
+import {
+  hasActiveCalendarConnection,
+  startGoogleCalendarConnect,
+} from "./lib/calendarConnect.js";
 import {
   composeReply,
   decideMessage,
   getChatReply,
+  getChatReplyWithCalendar,
   isUsableReply,
+  looksCalendarRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -305,6 +317,10 @@ async function fulfillRoutedDecision(
     return decision.reply;
   }
 
+  if (decision.type === "calendar_needs_connect") {
+    return decision;
+  }
+
   return decision.reply ?? null;
 }
 
@@ -413,6 +429,127 @@ async function sendBubbles(ctx, reply, userName = null) {
   await sendSequence(ctx, bubbles);
 }
 
+function looksLikeCalendarConnectAck(text) {
+  return /^(done|ok|okay|connected|linked|finished|ready|i(?:'?m| am) done|all done)[.!]?$/i.test(
+    String(text || "").trim(),
+  );
+}
+
+async function sendCalendarConnectLink(ctx, link) {
+  await ctx.reply(
+    "your google calendar isn't linked yet — tap the link below to connect, and i'll finish what you asked right after",
+  );
+  await ctx.reply(link, {
+    disable_web_page_preview: true,
+    link_preview_options: { is_disabled: true },
+  });
+}
+
+async function resumePendingCalendarAfterConnect(
+  ctx,
+  started,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  try {
+    await started.waitForConnection(180000);
+  } catch (err) {
+    console.error("Calendar OAuth wait ended:", err.message);
+    return;
+  }
+
+  const pending = getPendingCalendarIntent(composioUserId);
+  if (!pending) return;
+
+  clearPendingCalendarIntent(composioUserId);
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  let reply;
+  try {
+    reply = await getChatReplyWithCalendar(
+      pending,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+      composioUserId,
+    );
+    if (reply && typeof reply === "object" && reply.type === "calendar_needs_connect") {
+      reply =
+        "still can't reach your calendar — try the connect link again?";
+    }
+  } catch (err) {
+    console.error("Pending calendar resume failed:", err.message);
+    reply = "linked — but something glitched adding that. say it again?";
+  }
+
+  if (!isUsableReply(reply)) {
+    reply = "you're linked — want to say that calendar thing again?";
+  }
+
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
+
+  await sendBubbles(ctx, reply, userName);
+}
+
+async function handleCalendarNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingCalendarIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGoogleCalendarConnect(composioUserId);
+  } catch (err) {
+    console.error("Calendar connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    const fallback =
+      "couldn't start the calendar connection — open Connect calendar from the menu and try again";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendCalendarConnectLink(ctx, started.link);
+
+  void resumePendingCalendarAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "your google calendar isn't linked yet — tap the link below to connect, and i'll finish what you asked right after";
+}
+
 async function sendEventReply(ctx, event, userMessage = "") {
   const chatId = ctx.chat.id;
   await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
@@ -515,7 +652,59 @@ async function handleUserMessage(ctx, userMessage) {
 
   let reply;
 
-  if (isNameQuestion(userMessage)) {
+  // If they linked Google Calendar and still have a pending ask (e.g. "add
+  // dentist"), finish that instead of making them type it again.
+  const pendingCalendar = composioUserId
+    ? getPendingCalendarIntent(composioUserId)
+    : null;
+  if (pendingCalendar) {
+    let connected = false;
+    try {
+      connected = await hasActiveCalendarConnection(composioUserId);
+    } catch (err) {
+      console.error("Calendar connection check failed:", err.message);
+    }
+
+    if (connected) {
+      clearPendingCalendarIntent(composioUserId);
+      const intent =
+        looksCalendarRelated(userMessage) &&
+        !looksLikeCalendarConnectAck(userMessage)
+          ? userMessage
+          : pendingCalendar;
+
+      try {
+        reply = await getChatReplyWithCalendar(
+          intent,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "calendar_needs_connect"
+        ) {
+          reply = await handleCalendarNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
+      } catch (err) {
+        console.error("Pending calendar fulfill failed:", err.message);
+        reply = null;
+      }
+    }
+  }
+
+  if (!reply && isNameQuestion(userMessage)) {
     reply = await composeReply(
       userName
         ? { type: "name_known", name: userName }
@@ -528,6 +717,7 @@ async function handleUserMessage(ctx, userMessage) {
       chatId,
     );
   } else if (
+    !reply &&
     looksLikePlaceAnswer(userMessage) &&
     assistantAskedForSearchLocation(previousHistory)
   ) {
@@ -547,7 +737,7 @@ async function handleUserMessage(ctx, userMessage) {
       userName,
       chatId,
     );
-  } else {
+  } else if (!reply) {
     let decision = await decideMessage(
       userMessage,
       previousHistory,
@@ -558,7 +748,20 @@ async function handleUserMessage(ctx, userMessage) {
       composioUserId,
     );
 
-    if (decision.type === "multi") {
+    if (decision.type === "calendar_needs_connect") {
+      reply = await handleCalendarNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "multi") {
       reply = await fulfillMultiDecision(
         chatId,
         decision.actions,
@@ -613,7 +816,15 @@ async function handleUserMessage(ctx, userMessage) {
     console.error("Mem0 save error:", err.message);
   }
 
-  await sendBubbles(ctx, reply, userName);
+  // Connect flow already sent its own messages (text + link).
+  if (
+    typeof reply === "string" &&
+    reply.includes("tap the link below to connect")
+  ) {
+    // Still save history above; skip duplicate send.
+  } else {
+    await sendBubbles(ctx, reply, userName);
+  }
   void maybeRollConversationSummary(chatId);
 }
 
@@ -671,7 +882,25 @@ async function sendMediaEventReply(ctx, event) {
   }
 }
 
-registerCommands(bot, sendEventReply, sendErrorReply);
+registerCommands(bot, sendEventReply, sendErrorReply, async (ctx, started) => {
+  const chatId = ctx.chat.id;
+  const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+  if (!composioUserId) return;
+
+  const { recentMessages, summary: conversationSummary } =
+    await loadConversationContext(chatId);
+  const userName = await getUserName(chatId);
+  const memories = await fetchMemories(chatId, "calendar", userName);
+
+  await resumePendingCalendarAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory: recentMessages,
+    memories,
+    conversationSummary,
+    userName,
+  });
+});
 
 bot.on(["voice", "audio"], async (ctx) => {
   await sendMediaEventReply(ctx, { type: "voice_unsupported" });

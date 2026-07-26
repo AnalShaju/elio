@@ -3,8 +3,9 @@ import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { composio } from "./lib/composio.js";
+import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
 import { track } from "./lib/posthog.js";
-import { getCurrentCity } from "./lib/session.js";
+import { getCurrentCity, setPendingCalendarIntent } from "./lib/session.js";
 import { getUserTimezone } from "./supabase.js";
 
 dotenv.config();
@@ -449,8 +450,6 @@ const CALENDAR_TOOL_SLUGS = [
 const CALENDAR_TOOLS_TTL_MS = 30 * 60 * 1000;
 const CALENDAR_TOOLS_CACHE_MAX = 500;
 const CALENDAR_MAX_ROUNDS = 3;
-const CALENDAR_NOT_CONNECTED_REPLY =
-  "your google calendar isn't linked to me yet — tap /connect_calendar and i'll take it from there";
 const CALENDAR_TROUBLE_REPLY =
   "couldn't get to your calendar just now — try me again in a bit?";
 
@@ -500,6 +499,8 @@ function looksCalendarRelated(text) {
   return CALENDAR_HINTS.some((pattern) => pattern.test(trimmed));
 }
 
+export { looksCalendarRelated };
+
 function wantsCalendarTool(text) {
   const t = String(text || "");
   return (
@@ -542,12 +543,7 @@ async function fetchCalendarTools(userId) {
 // way to tell "run /connect_calendar" apart from "google hiccuped". Only checked
 // after a tool actually fails, to keep the working path at one round-trip.
 async function hasCalendarConnection(userId) {
-  const accounts = await composio.connectedAccounts.list({
-    userIds: [String(userId)],
-    toolkitSlugs: [CALENDAR_TOOLKIT],
-    statuses: ["ACTIVE"],
-  });
-  return (accounts?.items?.length || 0) > 0;
+  return hasActiveCalendarConnection(userId);
 }
 
 function parseToolArguments(toolCall) {
@@ -805,7 +801,11 @@ export async function getChatReplyWithCalendar(
 
         try {
           if (!(await hasCalendarConnection(composioUserId))) {
-            return CALENDAR_NOT_CONNECTED_REPLY;
+            setPendingCalendarIntent(composioUserId, userMessage);
+            return {
+              type: "calendar_needs_connect",
+              pendingMessage: userMessage,
+            };
           }
         } catch (checkErr) {
           console.error(
@@ -856,9 +856,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Tell them to run /connect_calendar to link Google Calendar, then they can say things like \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Tell them they can use Connect calendar from the bot menu (or you'll send a connect link when they ask to add something). Example asks: \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar via /connect_calendar, friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar (connect from the menu), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
@@ -928,18 +928,23 @@ export async function decideMessage(
     }
 
     try {
-      return {
-        type: "chat",
-        reply: await getChatReplyWithCalendar(
-          userMessage,
-          history,
-          memories,
-          conversationSummary,
-          userName,
-          trackingId,
-          composioUserId,
-        ),
-      };
+      const calendarReply = await getChatReplyWithCalendar(
+        userMessage,
+        history,
+        memories,
+        conversationSummary,
+        userName,
+        trackingId,
+        composioUserId,
+      );
+      if (
+        calendarReply &&
+        typeof calendarReply === "object" &&
+        calendarReply.type === "calendar_needs_connect"
+      ) {
+        return calendarReply;
+      }
+      return { type: "chat", reply: calendarReply };
     } catch (err) {
       console.error("Calendar reply failed:", err.message);
       return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
