@@ -537,9 +537,6 @@ async function fetchCalendarTools(userId) {
   return tools;
 }
 
-// Temporary export for tmp-calendar-tools-test.js — remove after verifying.
-export { CALENDAR_TOOL_SLUGS, fetchCalendarTools };
-
 // Composio reports an unlinked calendar as the same opaque "error executing the
 // tool" as any other failure, so asking about the connection is the only reliable
 // way to tell "run /connect_calendar" apart from "google hiccuped". Only checked
@@ -859,9 +856,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar (after /connect_calendar). Give a few example things to say. Mention /about and /connect_calendar. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Tell them to run /connect_calendar to link Google Calendar, then they can say things like \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar when connected, friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar via /connect_calendar, friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
