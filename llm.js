@@ -453,14 +453,12 @@ const CALENDAR_TOOL_SLUGS = [
   "GOOGLECALENDAR_FIND_FREE_SLOTS",
 ];
 const CALENDAR_TOOLS_TTL_MS = 30 * 60 * 1000;
-const CALENDAR_TOOLS_CACHE_MAX = 500;
-const CALENDAR_MAX_ROUNDS = 3;
+const CALENDAR_MAX_ROUNDS = 2;
 const CALENDAR_TROUBLE_REPLY =
   "couldn't get to your calendar just now — try me again in a bit?";
 
-// Model sometimes ignores tools and invents "i can't add to calendar / i can
-// remind you" from older prompt habits. Those replies must never ship when
-// calendar tools were actually available.
+// Tool schemas are the same for every user — cache once, not per Telegram id.
+let calendarToolsCache = { fetchedAt: 0, tools: [] };
 function looksLikeCalendarCapabilityRefusal(text) {
   const t = String(text || "").toLowerCase();
   if (!t.trim()) return false;
@@ -478,9 +476,9 @@ function looksLikeCalendarCapabilityRefusal(text) {
   );
 }
 
-// Tool schemas barely change, and refetching them adds a round-trip before the
-// model even sees the message.
-const calendarToolCache = new Map();
+// Model sometimes ignores tools and invents "i can't add to calendar / i can
+// remind you" from older prompt habits. Those replies must never ship when
+// calendar tools were actually available.
 
 const CALENDAR_HINTS = [
   // calendar + common misspelling "calender" / plurals
@@ -529,21 +527,18 @@ function wantsCalendarTool(text) {
 async function fetchCalendarTools(userId) {
   if (!composio || !userId) return [];
 
-  const key = String(userId);
-  const cached = calendarToolCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt < CALENDAR_TOOLS_TTL_MS) {
-    return cached.tools;
+  if (
+    calendarToolsCache.tools.length > 0 &&
+    Date.now() - calendarToolsCache.fetchedAt < CALENDAR_TOOLS_TTL_MS
+  ) {
+    return calendarToolsCache.tools;
   }
 
-  const fetched = await composio.tools.get(key, {
+  const fetched = await composio.tools.get(String(userId), {
     tools: CALENDAR_TOOL_SLUGS,
   });
   const tools = Array.isArray(fetched) ? fetched : [];
-  // Each entry holds ~50KB of schema, so cap it rather than let it grow per user.
-  if (calendarToolCache.size >= CALENDAR_TOOLS_CACHE_MAX) {
-    calendarToolCache.clear();
-  }
-  calendarToolCache.set(key, { fetchedAt: Date.now(), tools });
+  calendarToolsCache = { fetchedAt: Date.now(), tools };
   return tools;
 }
 
@@ -762,8 +757,8 @@ export async function getChatReplyWithCalendar(
       !sawToolCall && !lastRound && wantsCalendarTool(userMessage);
     const response = await callLlm(
       messages,
-      500,
-      0.5,
+      lastRound ? 180 : 350,
+      0.4,
       TIMEOUT_MS,
       false,
       trackingId,
@@ -850,12 +845,11 @@ const TASK_TOOL_SLUGS = [
   "GOOGLETASKS_DELETE_TASK",
 ];
 const TASKS_TOOLS_TTL_MS = 30 * 60 * 1000;
-const TASKS_TOOLS_CACHE_MAX = 500;
-const TASKS_MAX_ROUNDS = 3;
+const TASKS_MAX_ROUNDS = 2;
 const TASKS_TROUBLE_REPLY =
   "couldn't get to your tasks just now — try me again in a bit?";
 
-const tasksToolCache = new Map();
+let tasksToolsCache = { fetchedAt: 0, tools: [] };
 
 function looksLikeTasksCapabilityRefusal(text) {
   const t = String(text || "").toLowerCase();
@@ -877,12 +871,14 @@ const TASK_HINTS = [
   /\btodos?\b/i,
   /\bto-?dos?\b/i,
   /\bto do\b/i,
+  /\bchecklist\b/i,
   /\bgoogle tasks?\b/i,
-  /\b(?:add|put|create).{0,60}\b(?:to\s+)?(?:my\s+)?(?:tasks?|todos?|to-?dos?|list)\b/i,
+  // Flexible: "add milk to my todo/task/list/stuff" — any "add X to/on my Y"
+  /\b(?:add|put|create)\s+.+\s+(?:to|on)\s+my\s+\w+/i,
   /\b(?:mark|complete|finish|check off).{0,40}\b(?:as\s+)?(?:done|complete|completed)\b/i,
-  /\b(?:delete|remove|clear).{0,40}\btasks?\b/i,
-  /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list)\b/i,
-  /\b(?:show|list|check|see)\b.{0,30}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?)\b/i,
+  /\b(?:delete|remove|clear).{0,40}\b(?:tasks?|todos?|to-?dos?|items?)\b/i,
+  /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list|checklist)\b/i,
+  /\b(?:show|list|check|see)\b.{0,30}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list|checklist)\b/i,
 ];
 
 function looksTasksRelated(text) {
@@ -891,7 +887,7 @@ function looksTasksRelated(text) {
   // Pure calendar phrases stay on the calendar path.
   if (
     /\b(calend[ae]r|appoin\w*ment|meeting|g-?cal)\b/i.test(trimmed) &&
-    !/\b(task|todo|to-?do|to do)\b/i.test(trimmed)
+    !/\b(task|todo|to-?do|to do|list|checklist)\b/i.test(trimmed)
   ) {
     return false;
   }
@@ -907,27 +903,26 @@ function wantsTasksTool(text) {
       t,
     ) ||
     /\bwhat(?:'?s| is| are).{0,40}\b(?:tasks?|todos?|to-?dos?|list)\b/i.test(t) ||
-    /\b(?:tasks?|todos?|to-?dos?)\b/i.test(t)
+    /\b(?:tasks?|todos?|to-?dos?)\b/i.test(t) ||
+    /\b(?:add|put|create)\s+.+\s+(?:to|on)\s+my\s+\w+/i.test(t)
   );
 }
 
 async function fetchTasksTools(userId) {
   if (!composio || !userId) return [];
 
-  const key = String(userId);
-  const cached = tasksToolCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt < TASKS_TOOLS_TTL_MS) {
-    return cached.tools;
+  if (
+    tasksToolsCache.tools.length > 0 &&
+    Date.now() - tasksToolsCache.fetchedAt < TASKS_TOOLS_TTL_MS
+  ) {
+    return tasksToolsCache.tools;
   }
 
-  const fetched = await composio.tools.get(key, {
+  const fetched = await composio.tools.get(String(userId), {
     tools: TASK_TOOL_SLUGS,
   });
   const tools = Array.isArray(fetched) ? fetched : [];
-  if (tasksToolCache.size >= TASKS_TOOLS_CACHE_MAX) {
-    tasksToolCache.clear();
-  }
-  tasksToolCache.set(key, { fetchedAt: Date.now(), tools });
+  tasksToolsCache = { fetchedAt: Date.now(), tools };
   return tools;
 }
 
@@ -948,7 +943,13 @@ async function runTasksTool(userId, toolCall) {
   const slug = toolCall?.function?.name;
   if (!slug) throw new Error("tasks tool call arrived with no name");
 
-  const args = parseToolArguments(toolCall);
+  const args = { ...parseToolArguments(toolCall) };
+  if (/INSERT_TASK|PATCH_TASK|DELETE_TASK|LIST_TASKS|GET_TASK/i.test(slug)) {
+    if (!args.tasklist_id && !args.taskListId && !args.tasklistId) {
+      args.tasklist_id = "@default";
+    }
+  }
+
   const executeBody = {
     userId: String(userId),
     arguments: args,
@@ -989,13 +990,16 @@ async function runTasksTool(userId, toolCall) {
   const data = result?.data ?? {};
 
   if (/INSERT_TASK|PATCH_TASK|DELETE_TASK/i.test(slug)) {
+    // Composio nests the Google Task under data.task
     const taskId =
       data.id ||
+      data.task?.id ||
       data.task_id ||
       data.taskId ||
       data.response_data?.id ||
-      data.response?.id;
-    // DELETE may only return success flag — still require some confirmation shape.
+      data.response_data?.task?.id ||
+      data.response?.id ||
+      data.response?.task?.id;
     if (!taskId && !/DELETE_TASK/i.test(slug)) {
       console.error(
         "Tasks mutate returned no task id:",
@@ -1006,6 +1010,27 @@ async function runTasksTool(userId, toolCall) {
   }
 
   return data;
+}
+
+function fastTasksConfirm(toolCall, data) {
+  const slug = toolCall?.function?.name || "";
+  const args = parseToolArguments(toolCall);
+  const title =
+    data?.task?.title || args.title || data?.title || "that";
+  if (/INSERT_TASK/i.test(slug)) {
+    return `got it — added ${title} to your tasks`;
+  }
+  if (/PATCH_TASK/i.test(slug)) {
+    const status = data?.task?.status || args.status;
+    if (status === "completed") {
+      return `done — marked ${title} complete`;
+    }
+    return `updated ${title}`;
+  }
+  if (/DELETE_TASK/i.test(slug)) {
+    return `removed that from your tasks`;
+  }
+  return null;
 }
 
 export async function getChatReplyWithTasks(
@@ -1042,7 +1067,8 @@ export async function getChatReplyWithTasks(
   systemContent += `\n\nGoogle Tasks — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Tasks through the tools in this request. Use them for add / list / complete / update / delete.
 - Do NOT say you can't manage their tasks. Do NOT invent a local reminder feature — reminders do not exist. Google Tasks only.
-- Prefer GOOGLETASKS_LIST_ALL_TASKS when they ask what's on their tasks without naming a list. Use GOOGLETASKS_LIST_TASK_LISTS if you need a tasklist_id first, then INSERT/PATCH/DELETE against that list.
+- For INSERT/PATCH/DELETE/LIST_TASKS use tasklist_id="@default" unless you already know another list id. Prefer GOOGLETASKS_LIST_ALL_TASKS when they ask what's on their tasks without naming a list.
+- Only fulfill the latest user ask in this turn — don't invent extra tasks from older chat.
 - For due dates, work from the current date/time above (timezone ${timezone}).
 - If a detail you truly need is missing, ask in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about tasks the way a friend would.
@@ -1062,8 +1088,8 @@ export async function getChatReplyWithTasks(
       !sawToolCall && !lastRound && wantsTasksTool(userMessage);
     const response = await callLlm(
       messages,
-      500,
-      0.5,
+      lastRound ? 180 : 350,
+      0.4,
       TIMEOUT_MS,
       false,
       trackingId,
@@ -1094,6 +1120,9 @@ export async function getChatReplyWithTasks(
       tool_calls: toolCalls,
     });
 
+    const fastBits = [];
+    let allMutatesOk = true;
+
     for (const toolCall of toolCalls) {
       try {
         const data = await runTasksTool(composioUserId, toolCall);
@@ -1102,7 +1131,11 @@ export async function getChatReplyWithTasks(
           tool_call_id: toolCall.id,
           content: JSON.stringify(data).slice(0, 4000),
         });
+        const fast = fastTasksConfirm(toolCall, data);
+        if (fast) fastBits.push(fast);
+        else allMutatesOk = false;
       } catch (err) {
+        allMutatesOk = false;
         console.error(
           `Tasks tool ${toolCall?.function?.name} failed:`,
           err.message,
@@ -1129,6 +1162,11 @@ export async function getChatReplyWithTasks(
           }),
         });
       }
+    }
+
+    // Skip a second LLM round for simple successful add/complete/delete.
+    if (allMutatesOk && fastBits.length === toolCalls.length) {
+      return fastBits.join(" | ");
     }
   }
 
