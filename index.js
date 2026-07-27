@@ -11,6 +11,9 @@ import {
   getPendingTasksIntent,
   setPendingTasksIntent,
   clearPendingTasksIntent,
+  getPendingContactsIntent,
+  setPendingContactsIntent,
+  clearPendingContactsIntent,
 } from "./lib/session.js";
 import {
   hasActiveCalendarConnection,
@@ -21,14 +24,20 @@ import {
   startGoogleTasksConnect,
 } from "./lib/tasksConnect.js";
 import {
+  hasActiveContactsConnection,
+  startGoogleContactsConnect,
+} from "./lib/contactsConnect.js";
+import {
   composeReply,
   decideMessage,
   getChatReply,
   getChatReplyWithCalendar,
   getChatReplyWithTasks,
+  getChatReplyWithContacts,
   isUsableReply,
   looksCalendarRelated,
   looksTasksRelated,
+  looksContactsRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -736,6 +745,153 @@ async function handleTasksNeedsConnect(
   return "your google tasks aren't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
+function looksLikeContactsConnectAck(text) {
+  return looksLikeCalendarConnectAck(text);
+}
+
+async function sendContactsConnectLink(ctx, link) {
+  await ctx.reply(
+    "your google contacts aren't linked yet — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Connect Google Contacts", url: link }],
+        ],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
+  );
+}
+
+async function resumePendingContactsAfterConnect(
+  ctx,
+  started,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  try {
+    await started.waitForConnection(180000);
+  } catch (err) {
+    console.error("Contacts OAuth wait ended:", err.message);
+    return;
+  }
+
+  const pending = getPendingContactsIntent(composioUserId);
+  if (!pending) return;
+
+  clearPendingContactsIntent(composioUserId);
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  let reply;
+  try {
+    reply = await getChatReplyWithContacts(
+      pending,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+      composioUserId,
+    );
+    if (
+      reply &&
+      typeof reply === "object" &&
+      reply.type === "contacts_needs_connect"
+    ) {
+      reply = "still can't reach your contacts — try the connect link again?";
+    }
+  } catch (err) {
+    console.error("Pending contacts resume failed:", err.message);
+    reply = "linked — but something glitched with that contact. say it again?";
+  }
+
+  if (!isUsableReply(reply)) {
+    reply = "you're linked — want to say that contacts thing again?";
+  }
+
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
+
+  await sendBubbles(ctx, reply, userName);
+}
+
+async function handleContactsNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingContactsIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGoogleContactsConnect(composioUserId);
+  } catch (err) {
+    console.error("Contacts connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingContactsIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithContacts(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+      } catch (err) {
+        console.error("Contacts after already-connected failed:", err.message);
+      }
+    }
+    const fallback =
+      "couldn't start the contacts connection — try again in a bit";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendContactsConnectLink(ctx, started.link);
+
+  void resumePendingContactsAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "your google contacts aren't linked yet — tap Connect below and i'll finish what you asked right after";
+}
+
 async function sendEventReply(ctx, event, userMessage = "") {
   const chatId = ctx.chat.id;
   await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
@@ -889,6 +1045,57 @@ async function handleUserMessage(ctx, userMessage) {
     }
   }
 
+  // If they linked Google Contacts and still have a pending ask, finish that.
+  const pendingContacts = composioUserId
+    ? getPendingContactsIntent(composioUserId)
+    : null;
+  if (!reply && pendingContacts) {
+    let connected = false;
+    try {
+      connected = await hasActiveContactsConnection(composioUserId);
+    } catch (err) {
+      console.error("Contacts connection check failed:", err.message);
+    }
+
+    if (connected) {
+      clearPendingContactsIntent(composioUserId);
+      const intent =
+        looksContactsRelated(userMessage) &&
+        !looksLikeContactsConnectAck(userMessage)
+          ? userMessage
+          : pendingContacts;
+
+      try {
+        reply = await getChatReplyWithContacts(
+          intent,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "contacts_needs_connect"
+        ) {
+          reply = await handleContactsNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
+      } catch (err) {
+        console.error("Pending contacts fulfill failed:", err.message);
+        reply = null;
+      }
+    }
+  }
+
   // If they linked Google Calendar and still have a pending ask (e.g. "add
   // dentist"), finish that instead of making them type it again.
   const pendingCalendar = composioUserId
@@ -987,6 +1194,19 @@ async function handleUserMessage(ctx, userMessage) {
 
     if (decision.type === "tasks_needs_connect") {
       reply = await handleTasksNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "contacts_needs_connect") {
+      reply = await handleContactsNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
         {
@@ -1167,6 +1387,25 @@ registerCommands(
     const memories = await fetchMemories(chatId, "tasks", userName);
 
     await resumePendingTasksAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      previousHistory: recentMessages,
+      memories,
+      conversationSummary,
+      userName,
+    });
+  },
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
+
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
+    const memories = await fetchMemories(chatId, "contacts", userName);
+
+    await resumePendingContactsAfterConnect(ctx, started, {
       chatId,
       composioUserId,
       previousHistory: recentMessages,
