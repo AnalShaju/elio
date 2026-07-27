@@ -4,8 +4,13 @@ import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { composio } from "./lib/composio.js";
 import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
+import { hasActiveTasksConnection } from "./lib/tasksConnect.js";
 import { track } from "./lib/posthog.js";
-import { getCurrentCity, setPendingCalendarIntent } from "./lib/session.js";
+import {
+  getCurrentCity,
+  setPendingCalendarIntent,
+  setPendingTasksIntent,
+} from "./lib/session.js";
 import { getUserTimezone } from "./supabase.js";
 
 dotenv.config();
@@ -833,6 +838,303 @@ export async function getChatReplyWithCalendar(
   return CALENDAR_TROUBLE_REPLY;
 }
 
+const TASKS_TOOLKIT = "googletasks";
+
+const TASK_TOOL_SLUGS = [
+  "GOOGLETASKS_INSERT_TASK",
+  "GOOGLETASKS_LIST_TASKS",
+  "GOOGLETASKS_LIST_ALL_TASKS",
+  "GOOGLETASKS_LIST_TASK_LISTS",
+  "GOOGLETASKS_GET_TASK",
+  "GOOGLETASKS_PATCH_TASK",
+  "GOOGLETASKS_DELETE_TASK",
+];
+const TASKS_TOOLS_TTL_MS = 30 * 60 * 1000;
+const TASKS_TOOLS_CACHE_MAX = 500;
+const TASKS_MAX_ROUNDS = 3;
+const TASKS_TROUBLE_REPLY =
+  "couldn't get to your tasks just now — try me again in a bit?";
+
+const tasksToolCache = new Map();
+
+function looksLikeTasksCapabilityRefusal(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t.trim()) return false;
+  return (
+    /can'?t (actually )?(add|put|create|access|use|reach|touch|edit|manage|see|check|read|view|list|open).{0,40}(task|todo|to-?do)/.test(
+      t,
+    ) ||
+    /don'?t (actually )?have (access to )?(.{0,20})(task|todo)/.test(t) ||
+    /no (way to|access to).{0,40}(task|todo)/.test(t) ||
+    /connect (your )?google tasks? first/.test(t) ||
+    (/(task|todo)/.test(t) && /from the (bot )?menu/.test(t)) ||
+    (/(task|todo)/.test(t) && /remind you/.test(t))
+  );
+}
+
+const TASK_HINTS = [
+  /\btasks?\b/i,
+  /\btodos?\b/i,
+  /\bto-?dos?\b/i,
+  /\bto do\b/i,
+  /\bgoogle tasks?\b/i,
+  /\b(?:add|put|create).{0,60}\b(?:to\s+)?(?:my\s+)?(?:tasks?|todos?|to-?dos?|list)\b/i,
+  /\b(?:mark|complete|finish|check off).{0,40}\b(?:as\s+)?(?:done|complete|completed)\b/i,
+  /\b(?:delete|remove|clear).{0,40}\btasks?\b/i,
+  /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list)\b/i,
+  /\b(?:show|list|check|see)\b.{0,30}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?)\b/i,
+];
+
+function looksTasksRelated(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  // Pure calendar phrases stay on the calendar path.
+  if (
+    /\b(calend[ae]r|appoin\w*ment|meeting|g-?cal)\b/i.test(trimmed) &&
+    !/\b(task|todo|to-?do|to do)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  return TASK_HINTS.some((pattern) => pattern.test(trimmed));
+}
+
+export { looksTasksRelated };
+
+function wantsTasksTool(text) {
+  const t = String(text || "");
+  return (
+    /\b(add|create|put|delete|remove|mark|complete|finish|list|show|check|see)\b/i.test(
+      t,
+    ) ||
+    /\bwhat(?:'?s| is| are).{0,40}\b(?:tasks?|todos?|to-?dos?|list)\b/i.test(t) ||
+    /\b(?:tasks?|todos?|to-?dos?)\b/i.test(t)
+  );
+}
+
+async function fetchTasksTools(userId) {
+  if (!composio || !userId) return [];
+
+  const key = String(userId);
+  const cached = tasksToolCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < TASKS_TOOLS_TTL_MS) {
+    return cached.tools;
+  }
+
+  const fetched = await composio.tools.get(key, {
+    tools: TASK_TOOL_SLUGS,
+  });
+  const tools = Array.isArray(fetched) ? fetched : [];
+  if (tasksToolCache.size >= TASKS_TOOLS_CACHE_MAX) {
+    tasksToolCache.clear();
+  }
+  tasksToolCache.set(key, { fetchedAt: Date.now(), tools });
+  return tools;
+}
+
+async function hasTasksConnection(userId) {
+  return hasActiveTasksConnection(userId);
+}
+
+async function resolveTasksConnectedAccountId(userId) {
+  const accounts = await composio.connectedAccounts.list({
+    userIds: [String(userId)],
+    toolkitSlugs: [TASKS_TOOLKIT],
+    statuses: ["ACTIVE"],
+  });
+  return accounts?.items?.[0]?.id || null;
+}
+
+async function runTasksTool(userId, toolCall) {
+  const slug = toolCall?.function?.name;
+  if (!slug) throw new Error("tasks tool call arrived with no name");
+
+  const args = parseToolArguments(toolCall);
+  const executeBody = {
+    userId: String(userId),
+    arguments: args,
+    dangerouslySkipVersionCheck: true,
+  };
+
+  try {
+    const connectedAccountId = await resolveTasksConnectedAccountId(userId);
+    if (connectedAccountId) {
+      executeBody.connectedAccountId = connectedAccountId;
+    }
+  } catch (err) {
+    console.error("Tasks connected-account resolve failed:", err.message);
+  }
+
+  console.log(
+    "Tasks execute:",
+    slug,
+    "userId=",
+    userId,
+    "args=",
+    JSON.stringify({
+      title: args.title,
+      notes: args.notes,
+      status: args.status,
+      task_id: args.task_id || args.taskId,
+      tasklist_id: args.tasklist_id || args.tasklistId || args.taskListId,
+      due: args.due,
+    }),
+  );
+
+  const result = await composio.tools.execute(slug, executeBody);
+
+  if (result?.successful === false) {
+    throw new Error(String(result?.error || "tasks tool failed"));
+  }
+
+  const data = result?.data ?? {};
+
+  if (/INSERT_TASK|PATCH_TASK|DELETE_TASK/i.test(slug)) {
+    const taskId =
+      data.id ||
+      data.task_id ||
+      data.taskId ||
+      data.response_data?.id ||
+      data.response?.id;
+    // DELETE may only return success flag — still require some confirmation shape.
+    if (!taskId && !/DELETE_TASK/i.test(slug)) {
+      console.error(
+        "Tasks mutate returned no task id:",
+        JSON.stringify(data).slice(0, 500),
+      );
+      throw new Error("tasks tool returned no task confirmation");
+    }
+  }
+
+  return data;
+}
+
+export async function getChatReplyWithTasks(
+  userMessage,
+  history = [],
+  memories = [],
+  conversationSummary = null,
+  userName = null,
+  trackingId = null,
+  composioUserId = null,
+) {
+  let tools = [];
+  try {
+    tools = await fetchTasksTools(composioUserId);
+  } catch (err) {
+    console.error("Composio tasks tools unavailable:", err.message);
+    return TASKS_TROUBLE_REPLY;
+  }
+
+  if (tools.length === 0) {
+    console.error("Composio returned no Google Tasks tools");
+    return TASKS_TROUBLE_REPLY;
+  }
+
+  const timezone = await resolveReplyTimezone(trackingId);
+  let systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
+    memories,
+    conversationSummary,
+    userName,
+    currentCity: getCurrentCity(trackingId),
+    timezone,
+  });
+
+  systemContent += `\n\nGoogle Tasks — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
+- You CAN reach this user's real Google Tasks through the tools in this request. Use them for add / list / complete / update / delete.
+- Do NOT say you can't manage their tasks. Do NOT invent a local reminder feature — reminders do not exist. Google Tasks only.
+- Prefer GOOGLETASKS_LIST_ALL_TASKS when they ask what's on their tasks without naming a list. Use GOOGLETASKS_LIST_TASK_LISTS if you need a tasklist_id first, then INSERT/PATCH/DELETE against that list.
+- For due dates, work from the current date/time above (timezone ${timezone}).
+- If a detail you truly need is missing, ask in one short line instead of guessing.
+- Never mention tools, functions, APIs, or JSON. Talk about tasks the way a friend would.
+- Only confirm after a tool result shows a real task id (or clear delete success). Never claim it worked if the tool failed.`;
+
+  const messages = [
+    { role: "system", content: systemContent },
+    ...sanitizeHistory(history),
+    { role: "user", content: userMessage },
+  ];
+
+  let sawToolCall = false;
+
+  for (let round = 0; round < TASKS_MAX_ROUNDS; round++) {
+    const lastRound = round === TASKS_MAX_ROUNDS - 1;
+    const forceTool =
+      !sawToolCall && !lastRound && wantsTasksTool(userMessage);
+    const response = await callLlm(
+      messages,
+      500,
+      0.5,
+      TIMEOUT_MS,
+      false,
+      trackingId,
+      tools,
+      lastRound ? "none" : forceTool ? "required" : "auto",
+    );
+    const toolCalls = response.toolCalls || [];
+
+    if (toolCalls.length === 0) {
+      const reply = cleanReply(response.content);
+      if (
+        isUsableReply(reply) &&
+        !looksTruncatedOutput(reply, response.finishReason)
+      ) {
+        if (!sawToolCall && looksLikeTasksCapabilityRefusal(reply)) {
+          return TASKS_TROUBLE_REPLY;
+        }
+        return reply;
+      }
+      break;
+    }
+
+    sawToolCall = true;
+
+    messages.push({
+      role: "assistant",
+      content: response.content || null,
+      tool_calls: toolCalls,
+    });
+
+    for (const toolCall of toolCalls) {
+      try {
+        const data = await runTasksTool(composioUserId, toolCall);
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify(data).slice(0, 4000),
+        });
+      } catch (err) {
+        console.error(
+          `Tasks tool ${toolCall?.function?.name} failed:`,
+          err.message,
+        );
+
+        try {
+          if (!(await hasTasksConnection(composioUserId))) {
+            setPendingTasksIntent(composioUserId, userMessage);
+            return {
+              type: "tasks_needs_connect",
+              pendingMessage: userMessage,
+            };
+          }
+        } catch (checkErr) {
+          console.error("Tasks connection check failed:", checkErr.message);
+        }
+
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({
+            failed: true,
+            note: "This tasks action did not go through. Tell the user it didn't work and they can try again shortly. Do not say it succeeded.",
+          }),
+        });
+      }
+    }
+  }
+
+  return TASKS_TROUBLE_REPLY;
+}
+
 function describeEvent(event) {
   switch (event.type) {
     case "name_unknown":
@@ -860,9 +1162,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, and Google Calendar once connected. Say if calendar isn't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\" or \"what's on my calendar\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, and Google Tasks once connected. Say if calendar/tasks aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"what's on my calendar\", \"add buy milk to my tasks\", \"what's on my task list\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar and Google Tasks (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
@@ -914,10 +1216,41 @@ export async function decideMessage(
   // Telegram user id (ctx.from.id). Used only for Composio — not chat.id.
   composioUserId = null,
 ) {
-  // Calendar asks skip routing: routing runs in JSON mode, which can't carry
-  // tool calls. Never silently fall back to ordinary chat for these requests —
-  // that makes the model falsely claim it cannot use Calendar (or offer removed
-  // features such as reminders) when Composio is misconfigured.
+  // Tasks / Calendar skip JSON routing so tool calls work. Tasks first so
+  // "task list" doesn't get stolen by calendar "schedule/list" hints.
+  if (looksTasksRelated(userMessage)) {
+    if (!composio) {
+      console.error("Tasks request skipped: COMPOSIO_API_KEY is missing");
+      return { type: "chat", reply: TASKS_TROUBLE_REPLY };
+    }
+    if (!composioUserId) {
+      console.error("Tasks request skipped: Telegram from.id is missing");
+      return { type: "chat", reply: TASKS_TROUBLE_REPLY };
+    }
+    try {
+      const tasksReply = await getChatReplyWithTasks(
+        userMessage,
+        history,
+        memories,
+        conversationSummary,
+        userName,
+        trackingId,
+        composioUserId,
+      );
+      if (
+        tasksReply &&
+        typeof tasksReply === "object" &&
+        tasksReply.type === "tasks_needs_connect"
+      ) {
+        return tasksReply;
+      }
+      return { type: "chat", reply: tasksReply };
+    } catch (err) {
+      console.error("Tasks reply failed:", err.message);
+      return { type: "chat", reply: TASKS_TROUBLE_REPLY };
+    }
+  }
+
   if (looksCalendarRelated(userMessage)) {
     if (!composio) {
       console.error(

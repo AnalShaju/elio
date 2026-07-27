@@ -8,18 +8,27 @@ import {
   getPendingCalendarIntent,
   setPendingCalendarIntent,
   clearPendingCalendarIntent,
+  getPendingTasksIntent,
+  setPendingTasksIntent,
+  clearPendingTasksIntent,
 } from "./lib/session.js";
 import {
   hasActiveCalendarConnection,
   startGoogleCalendarConnect,
 } from "./lib/calendarConnect.js";
 import {
+  hasActiveTasksConnection,
+  startGoogleTasksConnect,
+} from "./lib/tasksConnect.js";
+import {
   composeReply,
   decideMessage,
   getChatReply,
   getChatReplyWithCalendar,
+  getChatReplyWithTasks,
   isUsableReply,
   looksCalendarRelated,
+  looksTasksRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -321,6 +330,10 @@ async function fulfillRoutedDecision(
     return decision;
   }
 
+  if (decision.type === "tasks_needs_connect") {
+    return decision;
+  }
+
   return decision.reply ?? null;
 }
 
@@ -576,6 +589,153 @@ async function handleCalendarNeedsConnect(
   return "your google calendar isn't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
+function looksLikeTasksConnectAck(text) {
+  return looksLikeCalendarConnectAck(text);
+}
+
+async function sendTasksConnectLink(ctx, link) {
+  await ctx.reply(
+    "your google tasks aren't linked yet — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Connect Google Tasks", url: link }],
+        ],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
+  );
+}
+
+async function resumePendingTasksAfterConnect(
+  ctx,
+  started,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  try {
+    await started.waitForConnection(180000);
+  } catch (err) {
+    console.error("Tasks OAuth wait ended:", err.message);
+    return;
+  }
+
+  const pending = getPendingTasksIntent(composioUserId);
+  if (!pending) return;
+
+  clearPendingTasksIntent(composioUserId);
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  let reply;
+  try {
+    reply = await getChatReplyWithTasks(
+      pending,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+      composioUserId,
+    );
+    if (
+      reply &&
+      typeof reply === "object" &&
+      reply.type === "tasks_needs_connect"
+    ) {
+      reply = "still can't reach your tasks — try the connect link again?";
+    }
+  } catch (err) {
+    console.error("Pending tasks resume failed:", err.message);
+    reply = "linked — but something glitched with that task. say it again?";
+  }
+
+  if (!isUsableReply(reply)) {
+    reply = "you're linked — want to say that tasks thing again?";
+  }
+
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
+
+  await sendBubbles(ctx, reply, userName);
+}
+
+async function handleTasksNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingTasksIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGoogleTasksConnect(composioUserId);
+  } catch (err) {
+    console.error("Tasks connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingTasksIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithTasks(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+      } catch (err) {
+        console.error("Tasks after already-connected failed:", err.message);
+      }
+    }
+    const fallback =
+      "couldn't start the tasks connection — try again in a bit";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendTasksConnectLink(ctx, started.link);
+
+  void resumePendingTasksAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "your google tasks aren't linked yet — tap Connect below and i'll finish what you asked right after";
+}
+
 async function sendEventReply(ctx, event, userMessage = "") {
   const chatId = ctx.chat.id;
   await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
@@ -678,12 +838,63 @@ async function handleUserMessage(ctx, userMessage) {
 
   let reply;
 
+  // If they linked Google Tasks and still have a pending ask, finish that first.
+  const pendingTasks = composioUserId
+    ? getPendingTasksIntent(composioUserId)
+    : null;
+  if (pendingTasks) {
+    let connected = false;
+    try {
+      connected = await hasActiveTasksConnection(composioUserId);
+    } catch (err) {
+      console.error("Tasks connection check failed:", err.message);
+    }
+
+    if (connected) {
+      clearPendingTasksIntent(composioUserId);
+      const intent =
+        looksTasksRelated(userMessage) &&
+        !looksLikeTasksConnectAck(userMessage)
+          ? userMessage
+          : pendingTasks;
+
+      try {
+        reply = await getChatReplyWithTasks(
+          intent,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "tasks_needs_connect"
+        ) {
+          reply = await handleTasksNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
+      } catch (err) {
+        console.error("Pending tasks fulfill failed:", err.message);
+        reply = null;
+      }
+    }
+  }
+
   // If they linked Google Calendar and still have a pending ask (e.g. "add
   // dentist"), finish that instead of making them type it again.
   const pendingCalendar = composioUserId
     ? getPendingCalendarIntent(composioUserId)
     : null;
-  if (pendingCalendar) {
+  if (!reply && pendingCalendar) {
     let connected = false;
     try {
       connected = await hasActiveCalendarConnection(composioUserId);
@@ -774,7 +985,20 @@ async function handleUserMessage(ctx, userMessage) {
       composioUserId,
     );
 
-    if (decision.type === "calendar_needs_connect") {
+    if (decision.type === "tasks_needs_connect") {
+      reply = await handleTasksNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "calendar_needs_connect") {
       reply = await handleCalendarNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
@@ -845,7 +1069,8 @@ async function handleUserMessage(ctx, userMessage) {
   // Connect flow already sent its own message + button.
   if (
     typeof reply === "string" &&
-    reply.includes("tap Connect below")
+    (reply.includes("tap Connect below") ||
+      reply.includes("aren't linked yet — tap Connect"))
   ) {
     // Still save history above; skip duplicate send.
   } else {
@@ -908,25 +1133,49 @@ async function sendMediaEventReply(ctx, event) {
   }
 }
 
-registerCommands(bot, sendEventReply, sendErrorReply, async (ctx, started) => {
-  const chatId = ctx.chat.id;
-  const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
-  if (!composioUserId) return;
+registerCommands(
+  bot,
+  sendEventReply,
+  sendErrorReply,
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
 
-  const { recentMessages, summary: conversationSummary } =
-    await loadConversationContext(chatId);
-  const userName = await getUserName(chatId);
-  const memories = await fetchMemories(chatId, "calendar", userName);
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
+    const memories = await fetchMemories(chatId, "calendar", userName);
 
-  await resumePendingCalendarAfterConnect(ctx, started, {
-    chatId,
-    composioUserId,
-    previousHistory: recentMessages,
-    memories,
-    conversationSummary,
-    userName,
-  });
-});
+    await resumePendingCalendarAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      previousHistory: recentMessages,
+      memories,
+      conversationSummary,
+      userName,
+    });
+  },
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
+
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
+    const memories = await fetchMemories(chatId, "tasks", userName);
+
+    await resumePendingTasksAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      previousHistory: recentMessages,
+      memories,
+      conversationSummary,
+      userName,
+    });
+  },
+);
 
 bot.on(["voice", "audio"], async (ctx) => {
   await sendMediaEventReply(ctx, { type: "voice_unsupported" });
