@@ -6,7 +6,6 @@ import { composio } from "./lib/composio.js";
 import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
 import {
   hasActiveContactsConnection,
-  resolveGoogleContactsAuthConfigId,
 } from "./lib/contactsConnect.js";
 import { hasActiveTasksConnection } from "./lib/tasksConnect.js";
 import { track } from "./lib/posthog.js";
@@ -1447,21 +1446,23 @@ export async function getChatReplyWithContacts(
   trackingId = null,
   composioUserId = null,
 ) {
-  // No auth config yet → Connect flow (handler will say it couldn't start a link).
+  // Unlinked users must get the Connect button immediately — don't burn an LLM
+  // tool round that times out into CONTACTS_TROUBLE_REPLY (no Connect CTA).
   try {
-    const connected = await hasContactsConnection(composioUserId);
-    if (!connected) {
-      const authConfigId = await resolveGoogleContactsAuthConfigId();
-      if (!authConfigId) {
-        setPendingContactsIntent(composioUserId, userMessage);
-        return {
-          type: "contacts_needs_connect",
-          pendingMessage: userMessage,
-        };
-      }
+    if (!(await hasContactsConnection(composioUserId))) {
+      setPendingContactsIntent(composioUserId, userMessage);
+      return {
+        type: "contacts_needs_connect",
+        pendingMessage: userMessage,
+      };
     }
   } catch (err) {
-    console.error("Contacts auth/connection precheck failed:", err.message);
+    console.error("Contacts connection precheck failed:", err.message);
+    setPendingContactsIntent(composioUserId, userMessage);
+    return {
+      type: "contacts_needs_connect",
+      pendingMessage: userMessage,
+    };
   }
 
   let tools = [];
