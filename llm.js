@@ -6,12 +6,14 @@ import { composio } from "./lib/composio.js";
 import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
 import { hasActiveDocsConnection } from "./lib/docsConnect.js";
 import { hasActiveDriveConnection } from "./lib/driveConnect.js";
+import { hasActiveGithubConnection } from "./lib/githubConnect.js";
 import { hasActiveTasksConnection } from "./lib/tasksConnect.js";
 import { track } from "./lib/posthog.js";
 import {
   getCurrentCity,
   setPendingCalendarIntent,
   setPendingDocsIntent,
+  setPendingGithubIntent,
   setPendingTasksIntent,
 } from "./lib/session.js";
 import { getUserTimezone } from "./supabase.js";
@@ -1649,6 +1651,386 @@ export async function getChatReplyWithDocs(
 }
 
 
+const GITHUB_TOOLKIT = "github";
+
+const GITHUB_TOOL_SLUGS = [
+  "GITHUB_GET_THE_AUTHENTICATED_USER",
+  "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
+  "GITHUB_GET_A_REPOSITORY",
+  "GITHUB_CREATE_AN_ISSUE",
+  "GITHUB_CREATE_AN_ISSUE_COMMENT",
+  "GITHUB_CLOSE_ISSUE",
+  "GITHUB_LIST_PULL_REQUESTS",
+  "GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS",
+];
+const GITHUB_TOOLS_TTL_MS = 30 * 60 * 1000;
+const GITHUB_MAX_ROUNDS = 2;
+const GITHUB_TROUBLE_REPLY =
+  "couldn't get to your github just now — try me again in a bit?";
+
+let githubToolsCache = { fetchedAt: 0, tools: [] };
+
+function looksLikeGithubCapabilityRefusal(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t.trim()) return false;
+  return (
+    /can'?t (actually )?(add|create|access|use|reach|touch|edit|manage|see|check|read|view|list|open|close).{0,40}(github|repo|repository|pull request|issue)/.test(
+      t,
+    ) ||
+    /don'?t (actually )?have (access to )?(.{0,20})(github|repo)/.test(t) ||
+    /no (way to|access to).{0,40}(github|repo)/.test(t) ||
+    /connect (your )?github first/.test(t) ||
+    (/\bgithub\b/.test(t) && /from the (bot )?menu/.test(t))
+  );
+}
+
+const GITHUB_HINTS = [
+  /\bgithub\b/i,
+  /\brepos?(?:itory|itories)?\b/i,
+  /\bpull\s*requests?\b/i,
+  /\bprs?\b/i,
+  /\b(?:create|open|file)\b.{0,30}\bissues?\b.{0,40}\b(?:on|in|for)\b/i,
+  /\b(?:create|open|file)\b.{0,20}\b(?:a\s+)?(?:github\s+)?issues?\b/i,
+  /\b(?:close|comment on)\b.{0,30}\bissues?\b/i,
+  /\b(?:list|show|see|check|find|search)\b.{0,30}\b(?:my\s+)?(?:github\s+)?(?:repos?|issues?|prs?|pull\s*requests?)\b/i,
+  /\bwhat(?:'?s| are)\b.{0,30}\b(?:my\s+)?(?:github\s+)?(?:repos?|issues?|prs?)\b/i,
+];
+
+function looksGithubRelated(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+
+  // Emotional "i have issues" / bare feelings — not GitHub.
+  if (
+    /\b(?:i have|having|personal|mental health)\b.{0,20}\bissues?\b/i.test(
+      trimmed,
+    ) &&
+    !/\b(github|repo|repository|pr|pull)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+
+  if (
+    /\b(calend[ae]r|appoin\w*ment|meeting|g-?cal)\b/i.test(trimmed) &&
+    !/\b(github|repo|repository|pr|pull\s*request)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  if (
+    /\b(task|todo|to-?do|checklist)\b/i.test(trimmed) &&
+    !/\b(github|repo|repository|pr|pull\s*request)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  if (
+    /\b(google\s*docs?|documents?)\b/i.test(trimmed) &&
+    !/\b(github|repo|repository)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+
+  // Bare "issue" without github/repo/PR context — skip.
+  if (
+    /\bissues?\b/i.test(trimmed) &&
+    !/\b(github|repo|repository|pr|pull|create|open|file|close|comment)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
+
+  return GITHUB_HINTS.some((pattern) => pattern.test(trimmed));
+}
+
+export { looksGithubRelated };
+
+function wantsGithubTool(text) {
+  const t = String(text || "");
+  return (
+    /\b(create|open|file|list|show|see|check|find|search|close|comment|get)\b/i.test(
+      t,
+    ) ||
+    /\b(github|repos?|repository|issue|pr|pull\s*request)\b/i.test(t)
+  );
+}
+
+async function fetchGithubTools(userId) {
+  if (!composio || !userId) return [];
+
+  if (
+    githubToolsCache.tools.length > 0 &&
+    Date.now() - githubToolsCache.fetchedAt < GITHUB_TOOLS_TTL_MS
+  ) {
+    return githubToolsCache.tools;
+  }
+
+  const fetched = await composio.tools.get(String(userId), {
+    tools: GITHUB_TOOL_SLUGS,
+  });
+  const tools = Array.isArray(fetched) ? fetched : [];
+  githubToolsCache = { fetchedAt: Date.now(), tools };
+  return tools;
+}
+
+async function hasGithubConnection(userId) {
+  return hasActiveGithubConnection(userId);
+}
+
+async function resolveGithubConnectedAccountId(userId) {
+  const accounts = await composio.connectedAccounts.list({
+    userIds: [String(userId)],
+    toolkitSlugs: [GITHUB_TOOLKIT],
+    statuses: ["ACTIVE"],
+  });
+  return accounts?.items?.[0]?.id || null;
+}
+
+function extractGithubIssueNumber(data) {
+  if (!data || typeof data !== "object") return null;
+  return (
+    data.number ||
+    data.issue?.number ||
+    data.response_data?.number ||
+    data.response?.number ||
+    null
+  );
+}
+
+async function runGithubTool(userId, toolCall) {
+  const slug = toolCall?.function?.name;
+  if (!slug) throw new Error("github tool call arrived with no name");
+
+  const args = { ...parseToolArguments(toolCall) };
+
+  const executeBody = {
+    userId: String(userId),
+    arguments: args,
+    dangerouslySkipVersionCheck: true,
+  };
+
+  try {
+    const connectedAccountId = await resolveGithubConnectedAccountId(userId);
+    if (connectedAccountId) {
+      executeBody.connectedAccountId = connectedAccountId;
+    }
+  } catch (err) {
+    console.error("Github connected-account resolve failed:", err.message);
+  }
+
+  console.log(
+    "Github execute:",
+    slug,
+    "userId=",
+    userId,
+    "args=",
+    JSON.stringify({
+      owner: args.owner,
+      repo: args.repo,
+      title: args.title,
+      issue_number: args.issue_number || args.issueNumber,
+      body: args.body ? String(args.body).slice(0, 80) : undefined,
+      q: args.q || args.query,
+      state: args.state,
+    }),
+  );
+
+  const result = await composio.tools.execute(slug, executeBody);
+
+  if (result?.successful === false) {
+    throw new Error(String(result?.error || "github tool failed"));
+  }
+
+  const data = result?.data ?? {};
+
+  if (/CREATE_AN_ISSUE$/i.test(slug) || /CREATE_AN_ISSUE[^_]/i.test(slug)) {
+    const num = extractGithubIssueNumber(data);
+    if (!num && !data.html_url && !data.url) {
+      console.error(
+        "Github create issue returned no confirmation:",
+        JSON.stringify(data).slice(0, 500),
+      );
+      throw new Error("github tool returned no issue confirmation");
+    }
+  }
+
+  return data;
+}
+
+function fastGithubConfirm(toolCall, data) {
+  const slug = toolCall?.function?.name || "";
+  const args = parseToolArguments(toolCall);
+  const title = args.title || data?.title || "that";
+  const num = extractGithubIssueNumber(data);
+  if (/CREATE_AN_ISSUE$/i.test(slug) || /GITHUB_CREATE_AN_ISSUE$/i.test(slug)) {
+    return num
+      ? `got it — opened issue #${num}: ${title}`
+      : `got it — opened issue: ${title}`;
+  }
+  if (/CREATE_AN_ISSUE_COMMENT/i.test(slug)) {
+    return `done — commented on that issue`;
+  }
+  if (/CLOSE_ISSUE/i.test(slug)) {
+    return `done — closed that issue`;
+  }
+  return null;
+}
+
+export async function getChatReplyWithGithub(
+  userMessage,
+  history = [],
+  memories = [],
+  conversationSummary = null,
+  userName = null,
+  trackingId = null,
+  composioUserId = null,
+) {
+  try {
+    if (!(await hasGithubConnection(composioUserId))) {
+      setPendingGithubIntent(composioUserId, userMessage);
+      return {
+        type: "github_needs_connect",
+        pendingMessage: userMessage,
+      };
+    }
+  } catch (err) {
+    console.error("Github connection precheck failed:", err.message);
+    setPendingGithubIntent(composioUserId, userMessage);
+    return {
+      type: "github_needs_connect",
+      pendingMessage: userMessage,
+    };
+  }
+
+  let tools = [];
+  try {
+    tools = await fetchGithubTools(composioUserId);
+  } catch (err) {
+    console.error("Composio github tools unavailable:", err.message);
+    return GITHUB_TROUBLE_REPLY;
+  }
+
+  if (tools.length === 0) {
+    console.error("Composio returned no GitHub tools");
+    return GITHUB_TROUBLE_REPLY;
+  }
+
+  const timezone = await resolveReplyTimezone(trackingId);
+  let systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
+    memories,
+    conversationSummary,
+    userName,
+    currentCity: getCurrentCity(trackingId),
+    timezone,
+  });
+
+  systemContent += `\n\nGitHub — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
+- You CAN reach this user's real GitHub through the tools in this request. Use them for repos / issues / PRs.
+- Do NOT say you can't manage their github. Do NOT invent fake repos or issue numbers.
+- Prefer GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER for "my repos", GITHUB_CREATE_AN_ISSUE for new issues (need owner + repo + title), GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS to find issues/PRs.
+- For CREATE_AN_ISSUE you need owner and repo — if missing, ask in one short line.
+- Only fulfill the latest user ask in this turn.
+- Never mention tools, functions, APIs, or JSON. Talk about github the way a friend would.
+- Only confirm create after a tool result shows a real issue number or url. Never claim it worked if the tool failed.`;
+
+  const messages = [
+    { role: "system", content: systemContent },
+    ...sanitizeHistory(history),
+    { role: "user", content: userMessage },
+  ];
+
+  let sawToolCall = false;
+
+  for (let round = 0; round < GITHUB_MAX_ROUNDS; round++) {
+    const lastRound = round === GITHUB_MAX_ROUNDS - 1;
+    const forceTool =
+      !sawToolCall && !lastRound && wantsGithubTool(userMessage);
+    const response = await callLlm(
+      messages,
+      lastRound ? 180 : 350,
+      0.4,
+      TIMEOUT_MS,
+      false,
+      trackingId,
+      tools,
+      lastRound ? "none" : forceTool ? "required" : "auto",
+    );
+    const toolCalls = response.toolCalls || [];
+
+    if (toolCalls.length === 0) {
+      const reply = cleanReply(response.content);
+      if (
+        isUsableReply(reply) &&
+        !looksTruncatedOutput(reply, response.finishReason)
+      ) {
+        if (!sawToolCall && looksLikeGithubCapabilityRefusal(reply)) {
+          return GITHUB_TROUBLE_REPLY;
+        }
+        return reply;
+      }
+      break;
+    }
+
+    sawToolCall = true;
+
+    messages.push({
+      role: "assistant",
+      content: response.content || null,
+      tool_calls: toolCalls,
+    });
+
+    const fastBits = [];
+    let allMutatesOk = true;
+
+    for (const toolCall of toolCalls) {
+      try {
+        const data = await runGithubTool(composioUserId, toolCall);
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify(data).slice(0, 4000),
+        });
+        const fast = fastGithubConfirm(toolCall, data);
+        if (fast) fastBits.push(fast);
+        else allMutatesOk = false;
+      } catch (err) {
+        allMutatesOk = false;
+        console.error(
+          `Github tool ${toolCall?.function?.name} failed:`,
+          err.message,
+        );
+
+        try {
+          if (!(await hasGithubConnection(composioUserId))) {
+            setPendingGithubIntent(composioUserId, userMessage);
+            return {
+              type: "github_needs_connect",
+              pendingMessage: userMessage,
+            };
+          }
+        } catch (checkErr) {
+          console.error("Github connection check failed:", checkErr.message);
+        }
+
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({
+            failed: true,
+            note: "This github action did not go through. Tell the user it didn't work and they can try again shortly. Do not say it succeeded.",
+          }),
+        });
+      }
+    }
+
+    if (allMutatesOk && fastBits.length === toolCalls.length) {
+      return fastBits.join(" | ");
+    }
+  }
+
+  return GITHUB_TROUBLE_REPLY;
+}
+
+
 function describeEvent(event) {
   switch (event.type) {
     case "name_unknown":
@@ -1676,9 +2058,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, and Google Docs once connected. Say if calendar/tasks/docs aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"what's on my calendar\", \"add buy milk to my tasks\", \"what's on my task list\", \"create a google doc called trip notes\", \"add this to my doc\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, Google Docs, and GitHub once connected. Say if those aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"add buy milk to my tasks\", \"create a google doc called trip notes\", \"list my github repos\", \"create an issue on owner/repo\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, and Google Docs (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, Google Docs, and GitHub (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
@@ -1731,7 +2113,7 @@ export async function decideMessage(
   composioUserId = null,
 ) {
   // Tasks / Docs / Calendar skip JSON routing so tool calls work.
-  // Priority: Tasks → Docs → Calendar.
+  // Priority: Tasks → Docs → GitHub → Calendar.
   if (looksTasksRelated(userMessage)) {
     if (!composio) {
       console.error("Tasks request skipped: COMPOSIO_API_KEY is missing");
@@ -1796,6 +2178,40 @@ export async function decideMessage(
     } catch (err) {
       console.error("Docs reply failed:", err.message);
       return { type: "chat", reply: DOCS_TROUBLE_REPLY };
+    }
+  }
+
+
+  if (looksGithubRelated(userMessage)) {
+    if (!composio) {
+      console.error("Github request skipped: COMPOSIO_API_KEY is missing");
+      return { type: "chat", reply: GITHUB_TROUBLE_REPLY };
+    }
+    if (!composioUserId) {
+      console.error("Github request skipped: Telegram from.id is missing");
+      return { type: "chat", reply: GITHUB_TROUBLE_REPLY };
+    }
+    try {
+      const githubReply = await getChatReplyWithGithub(
+        userMessage,
+        history,
+        memories,
+        conversationSummary,
+        userName,
+        trackingId,
+        composioUserId,
+      );
+      if (
+        githubReply &&
+        typeof githubReply === "object" &&
+        githubReply.type === "github_needs_connect"
+      ) {
+        return githubReply;
+      }
+      return { type: "chat", reply: githubReply };
+    } catch (err) {
+      console.error("Github reply failed:", err.message);
+      return { type: "chat", reply: GITHUB_TROUBLE_REPLY };
     }
   }
 

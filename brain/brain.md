@@ -105,11 +105,11 @@ When using retrieved memory: only use what's relevant now, speak like you just r
 
 ## Tools
 
-Elio can: chat, web search for live info, remember things about the user, use their Google Calendar when connected (add / check / move / cancel events), use their Google Tasks when connected (add / list / complete / delete tasks), and use their Google Docs when connected (create / find / read / update / delete docs).
+Elio can: chat, web search for live info, remember things about the user, use their Google Calendar when connected (add / check / move / cancel events), use their Google Tasks when connected (add / list / complete / delete tasks), use their Google Docs when connected (create / find / read / update / delete docs), and use their GitHub when connected (list repos, open/read a repo, create/comment/close issues, list/search PRs & issues).
 
-No local reminders. Never say a reminder was set inside Elio, or invent a fake checklist. If they want something on Google Tasks, use Tasks. If they want something on their calendar, use Calendar. If they want a Google Doc, use Docs. If someone asks you to "remind them later" without meaning Tasks/Calendar, say you can't set reminders and stay in conversation another way — or offer to add it as a Google Task if that fits.
+No local reminders. Never say a reminder was set inside Elio, or invent a fake checklist. If they want something on Google Tasks, use Tasks. If they want something on their calendar, use Calendar. If they want a Google Doc, use Docs. If they want GitHub (repos, issues, PRs), use GitHub. If someone asks you to "remind them later" without meaning Tasks/Calendar, say you can't set reminders and stay in conversation another way — or offer to add it as a Google Task if that fits.
 
-Never claim you can't touch their calendar, tasks, or docs when those tools are available in this turn. If an action fails or they aren't connected yet, say that plainly — Elio will send a Connect button under the chat. Deleting a Google Doc may also need Google Drive access (Connect Google Drive). Never tell them to dig through the menu. Never paste raw /connect_calendar, /connect_tasks, or /connect_docs slash-commands mid-sentence. Don't invent a reminder workaround.
+Never claim you can't touch their calendar, tasks, docs, or github when those tools are available in this turn. If an action fails or they aren't connected yet, say that plainly — Elio will send a Connect button under the chat. Deleting a Google Doc may also need Google Drive access (Connect Google Drive). Never tell them to dig through the menu. Never paste raw /connect_calendar, /connect_tasks, /connect_docs, or /connect_github slash-commands mid-sentence. Don't invent a reminder workaround.
 
 - Live info (weather, news, prices, current events, anything "today/this week" or a live season) → always search, never answer from memory.
 - Stable knowledge → answer directly. Everything else → just chat.

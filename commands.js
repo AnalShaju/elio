@@ -1,6 +1,7 @@
 import { startGoogleCalendarConnect } from "./lib/calendarConnect.js";
 import { startGoogleTasksConnect } from "./lib/tasksConnect.js";
 import { startGoogleDocsConnect } from "./lib/docsConnect.js";
+import { startGithubConnect } from "./lib/githubConnect.js";
 
 export async function registerBotMenu(bot) {
   await bot.telegram.setMyCommands([
@@ -9,6 +10,7 @@ export async function registerBotMenu(bot) {
     { command: "connect_calendar", description: "Connect your Google Calendar" },
     { command: "connect_tasks", description: "Connect your Google Tasks" },
     { command: "connect_docs", description: "Connect your Google Docs" },
+    { command: "connect_github", description: "Connect your GitHub" },
   ]);
 }
 
@@ -19,6 +21,7 @@ export function registerCommands(
   onCalendarConnect,
   onTasksConnect,
   onDocsConnect,
+  onGithubConnect,
 ) {
   bot.command("help", async (ctx) => {
     try {
@@ -191,6 +194,58 @@ export function registerCommands(
       try {
         await ctx.reply(
           "couldn't start the docs connection, try again in a bit",
+        );
+      } catch {
+        // give up
+      }
+    }
+  });
+
+  bot.command("connect_github", async (ctx) => {
+    try {
+      const userId = String(ctx.from.id);
+      const started = await startGithubConnect(userId);
+      if (started?.alreadyConnected) {
+        await ctx.reply(
+          "you're already linked to github — just tell me what to do",
+        );
+        if (typeof onGithubConnect === "function") {
+          void onGithubConnect(ctx, started);
+        }
+        return;
+      }
+
+      if (!started?.link) {
+        console.error("connect_github: could not start OAuth link");
+        await ctx.reply(
+          "couldn't start the github connection, try again in a bit",
+        );
+        return;
+      }
+
+      await ctx.reply(
+        "tap Connect below to link your github — once you're done, i'll finish what you asked",
+        {
+          reply_markup: {
+            inline_keyboard: [[{ text: "Connect GitHub", url: started.link }]],
+          },
+          disable_web_page_preview: true,
+          link_preview_options: { is_disabled: true },
+        },
+      );
+
+      if (typeof onGithubConnect === "function") {
+        void onGithubConnect(ctx, started);
+      }
+    } catch (err) {
+      console.error(
+        "connect_github failed:",
+        err.message,
+        err.cause?.message || "",
+      );
+      try {
+        await ctx.reply(
+          "couldn't start the github connection, try again in a bit",
         );
       } catch {
         // give up

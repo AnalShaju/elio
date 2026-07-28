@@ -14,6 +14,9 @@ import {
   getPendingDocsIntent,
   setPendingDocsIntent,
   clearPendingDocsIntent,
+  getPendingGithubIntent,
+  setPendingGithubIntent,
+  clearPendingGithubIntent,
 } from "./lib/session.js";
 import {
   hasActiveCalendarConnection,
@@ -31,16 +34,22 @@ import {
   startGoogleDriveConnect,
 } from "./lib/driveConnect.js";
 import {
+  hasActiveGithubConnection,
+  startGithubConnect,
+} from "./lib/githubConnect.js";
+import {
   composeReply,
   decideMessage,
   getChatReply,
   getChatReplyWithCalendar,
   getChatReplyWithTasks,
   getChatReplyWithDocs,
+  getChatReplyWithGithub,
   isUsableReply,
   looksCalendarRelated,
   looksTasksRelated,
   looksDocsRelated,
+  looksGithubRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -351,6 +360,10 @@ async function fulfillRoutedDecision(
   }
 
   if (decision.type === "drive_needs_connect") {
+    return decision;
+  }
+
+  if (decision.type === "github_needs_connect") {
     return decision;
   }
 
@@ -903,6 +916,151 @@ async function handleDocsNeedsConnect(
   return "your google docs aren't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
+function looksLikeGithubConnectAck(text) {
+  return looksLikeCalendarConnectAck(text);
+}
+
+async function sendGithubConnectLink(ctx, link) {
+  await ctx.reply(
+    "your github isn't linked yet — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [[{ text: "Connect GitHub", url: link }]],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
+  );
+}
+
+async function resumePendingGithubAfterConnect(
+  ctx,
+  started,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  try {
+    await started.waitForConnection(180000);
+  } catch (err) {
+    console.error("Github OAuth wait ended:", err.message);
+    return;
+  }
+
+  const pending = getPendingGithubIntent(composioUserId);
+  if (!pending) return;
+
+  clearPendingGithubIntent(composioUserId);
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  let reply;
+  try {
+    reply = await getChatReplyWithGithub(
+      pending,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+      composioUserId,
+    );
+    if (
+      reply &&
+      typeof reply === "object" &&
+      reply.type === "github_needs_connect"
+    ) {
+      reply = "still can't reach your github — try the connect link again?";
+    }
+  } catch (err) {
+    console.error("Pending github resume failed:", err.message);
+    reply = "linked — but something glitched with that github ask. say it again?";
+  }
+
+  if (!isUsableReply(reply)) {
+    reply = "you're linked — want to say that github thing again?";
+  }
+
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
+
+  await sendBubbles(ctx, reply, userName);
+}
+
+async function handleGithubNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingGithubIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGithubConnect(composioUserId);
+  } catch (err) {
+    console.error("Github connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingGithubIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithGithub(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+      } catch (err) {
+        console.error("Github after already-connected failed:", err.message);
+      }
+    }
+    const fallback =
+      "couldn't start the github connection — try again in a bit";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendGithubConnectLink(ctx, started.link);
+
+  void resumePendingGithubAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "your github isn't linked yet — tap Connect below and i'll finish what you asked right after";
+}
+
 async function sendDriveConnectLink(ctx, link) {
   await ctx.reply(
     "to delete google docs i need drive access — tap Connect below and i'll finish what you asked right after",
@@ -1206,6 +1364,57 @@ async function handleUserMessage(ctx, userMessage) {
     }
   }
 
+  // If they linked GitHub and still have a pending ask, finish that.
+  const pendingGithub = composioUserId
+    ? getPendingGithubIntent(composioUserId)
+    : null;
+  if (!reply && pendingGithub) {
+    let connected = false;
+    try {
+      connected = await hasActiveGithubConnection(composioUserId);
+    } catch (err) {
+      console.error("Github connection check failed:", err.message);
+    }
+
+    if (connected) {
+      clearPendingGithubIntent(composioUserId);
+      const intent =
+        looksGithubRelated(userMessage) &&
+        !looksLikeGithubConnectAck(userMessage)
+          ? userMessage
+          : pendingGithub;
+
+      try {
+        reply = await getChatReplyWithGithub(
+          intent,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "github_needs_connect"
+        ) {
+          reply = await handleGithubNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
+      } catch (err) {
+        console.error("Pending github fulfill failed:", err.message);
+        reply = null;
+      }
+    }
+  }
+
   // If they linked Google Calendar and still have a pending ask (e.g. "add
   // dentist"), finish that instead of making them type it again.
   const pendingCalendar = composioUserId
@@ -1330,6 +1539,19 @@ async function handleUserMessage(ctx, userMessage) {
       );
     } else if (decision.type === "drive_needs_connect") {
       reply = await handleDriveNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "github_needs_connect") {
+      reply = await handleGithubNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
         {
@@ -1529,6 +1751,25 @@ registerCommands(
     const memories = await fetchMemories(chatId, "docs", userName);
 
     await resumePendingDocsAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      previousHistory: recentMessages,
+      memories,
+      conversationSummary,
+      userName,
+    });
+  },
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
+
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
+    const memories = await fetchMemories(chatId, "github", userName);
+
+    await resumePendingGithubAfterConnect(ctx, started, {
       chatId,
       composioUserId,
       previousHistory: recentMessages,
