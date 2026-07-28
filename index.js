@@ -28,6 +28,9 @@ import {
   startGoogleDocsConnect,
 } from "./lib/docsConnect.js";
 import {
+  startGoogleDriveConnect,
+} from "./lib/driveConnect.js";
+import {
   composeReply,
   decideMessage,
   getChatReply,
@@ -344,6 +347,10 @@ async function fulfillRoutedDecision(
   }
 
   if (decision.type === "docs_needs_connect") {
+    return decision;
+  }
+
+  if (decision.type === "drive_needs_connect") {
     return decision;
   }
 
@@ -896,6 +903,91 @@ async function handleDocsNeedsConnect(
   return "your google docs aren't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
+async function sendDriveConnectLink(ctx, link) {
+  await ctx.reply(
+    "to delete google docs i need drive access — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Connect Google Drive", url: link }],
+        ],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
+  );
+}
+
+async function handleDriveNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingDocsIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGoogleDriveConnect(composioUserId);
+  } catch (err) {
+    console.error("Drive connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingDocsIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithDocs(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "drive_needs_connect"
+        ) {
+          // fall through to fallback
+        }
+      } catch (err) {
+        console.error("Docs after drive already-connected failed:", err.message);
+      }
+    }
+    const fallback =
+      "couldn't start the drive connection — try again in a bit";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendDriveConnectLink(ctx, started.link);
+
+  // After Drive OAuth, resume the pending docs delete ask.
+  void resumePendingDocsAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "to delete google docs i need drive access — tap Connect below and i'll finish what you asked right after";
+}
+
 async function sendEventReply(ctx, event, userMessage = "") {
   const chatId = ctx.chat.id;
   await ensureUser(chatId, ctx.from.first_name, ctx.from.username);
@@ -1093,6 +1185,20 @@ async function handleUserMessage(ctx, userMessage) {
             userName,
           });
         }
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "drive_needs_connect"
+        ) {
+          reply = await handleDriveNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
       } catch (err) {
         console.error("Pending docs fulfill failed:", err.message);
         reply = null;
@@ -1211,6 +1317,19 @@ async function handleUserMessage(ctx, userMessage) {
       );
     } else if (decision.type === "docs_needs_connect") {
       reply = await handleDocsNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "drive_needs_connect") {
+      reply = await handleDriveNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
         {

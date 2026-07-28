@@ -5,6 +5,7 @@ import { fileURLToPath } from "url";
 import { composio } from "./lib/composio.js";
 import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
 import { hasActiveDocsConnection } from "./lib/docsConnect.js";
+import { hasActiveDriveConnection } from "./lib/driveConnect.js";
 import { hasActiveTasksConnection } from "./lib/tasksConnect.js";
 import { track } from "./lib/posthog.js";
 import {
@@ -1208,6 +1209,8 @@ const DOCS_TOOL_SLUGS = [
   "GOOGLEDOCS_GET_DOCUMENT_BY_ID",
   "GOOGLEDOCS_INSERT_TEXT_ACTION",
   "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN",
+  // Whole-doc delete is a Drive action (Docs API has no delete-document tool).
+  "GOOGLEDRIVE_TRASH_FILE",
 ];
 const DOCS_TOOLS_TTL_MS = 30 * 60 * 1000;
 const DOCS_MAX_ROUNDS = 2;
@@ -1220,7 +1223,7 @@ function looksLikeDocsCapabilityRefusal(text) {
   const t = String(text || "").toLowerCase();
   if (!t.trim()) return false;
   return (
-    /can'?t (actually )?(add|create|write|access|use|reach|touch|edit|manage|see|check|read|view|list|open).{0,40}(doc|document|google docs)/.test(
+    /can'?t (actually )?(add|create|write|access|use|reach|touch|edit|manage|see|check|read|view|list|open|delete|remove|trash).{0,40}(doc|document|google docs)/.test(
       t,
     ) ||
     /don'?t (actually )?have (access to )?(.{0,20})(google docs|document)/.test(
@@ -1241,7 +1244,21 @@ const DOCS_HINTS = [
   /\b(?:find|search|open|read|show|get)\b.{0,40}\b(?:google\s*)?docs?\b/i,
   /\b(?:find|search|open|read|show|get)\b.{0,40}\bdocuments?\b/i,
   /\bwhat(?:'?s| is)\b.{0,30}\b(?:in|on)\b.{0,20}\b(?:my\s+)?(?:google\s*)?docs?\b/i,
+  /\b(?:delete|remove|trash)\b.{0,40}\b(?:google\s*)?docs?\b/i,
+  /\b(?:delete|remove|trash)\b.{0,40}\bdocuments?\b/i,
 ];
+
+function looksDocsDeleteRelated(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  return (
+    /\b(?:delete|remove|trash)\b.{0,50}\b(?:google\s*)?docs?\b/i.test(trimmed) ||
+    /\b(?:delete|remove|trash)\b.{0,50}\bdocuments?\b/i.test(trimmed) ||
+    /\b(?:delete|remove|trash)\b.{0,40}\b(?:that|the|my)\b.{0,20}\bdocs?\b/i.test(
+      trimmed,
+    )
+  );
+}
 
 function looksDocsRelated(text) {
   const trimmed = String(text || "").trim();
@@ -1250,7 +1267,7 @@ function looksDocsRelated(text) {
   // Bare "docs" slang without create/write/google/document intent — skip.
   if (
     /\bdocs?\b/i.test(trimmed) &&
-    !/\b(google\s*docs?|documents?|create|make|write|start|add|put|append|find|search|open|read|show|get)\b/i.test(
+    !/\b(google\s*docs?|documents?|create|make|write|start|add|put|append|find|search|open|read|show|get|delete|remove|trash)\b/i.test(
       trimmed,
     )
   ) {
@@ -1278,7 +1295,7 @@ export { looksDocsRelated };
 function wantsDocsTool(text) {
   const t = String(text || "");
   return (
-    /\b(create|make|write|start|add|put|append|find|search|open|read|show|get|update|edit)\b/i.test(
+    /\b(create|make|write|start|add|put|append|find|search|open|read|show|get|update|edit|delete|remove|trash)\b/i.test(
       t,
     ) ||
     /\b(google\s*docs?|documents?)\b/i.test(t)
@@ -1311,6 +1328,15 @@ async function resolveDocsConnectedAccountId(userId) {
   const accounts = await composio.connectedAccounts.list({
     userIds: [String(userId)],
     toolkitSlugs: [DOCS_TOOLKIT],
+    statuses: ["ACTIVE"],
+  });
+  return accounts?.items?.[0]?.id || null;
+}
+
+async function resolveDriveConnectedAccountId(userId) {
+  const accounts = await composio.connectedAccounts.list({
+    userIds: [String(userId)],
+    toolkitSlugs: ["googledrive"],
     statuses: ["ACTIVE"],
   });
   return accounts?.items?.[0]?.id || null;
@@ -1351,6 +1377,18 @@ async function runDocsTool(userId, toolCall) {
 
   const args = { ...parseToolArguments(toolCall) };
 
+  if (/GOOGLEDRIVE_TRASH_FILE/i.test(slug)) {
+    if (!args.file_id && !args.fileId) {
+      args.file_id =
+        args.document_id ||
+        args.documentId ||
+        args.id ||
+        args.doc_id ||
+        args.docId ||
+        null;
+    }
+  }
+
   const executeBody = {
     userId: String(userId),
     arguments: args,
@@ -1358,12 +1396,14 @@ async function runDocsTool(userId, toolCall) {
   };
 
   try {
-    const connectedAccountId = await resolveDocsConnectedAccountId(userId);
+    const connectedAccountId = /GOOGLEDRIVE_/i.test(slug)
+      ? await resolveDriveConnectedAccountId(userId)
+      : await resolveDocsConnectedAccountId(userId);
     if (connectedAccountId) {
       executeBody.connectedAccountId = connectedAccountId;
     }
   } catch (err) {
-    console.error("Docs connected-account resolve failed:", err.message);
+    console.error("Docs/Drive connected-account resolve failed:", err.message);
   }
 
   console.log(
@@ -1375,6 +1415,7 @@ async function runDocsTool(userId, toolCall) {
     JSON.stringify({
       title: args.title,
       document_id: args.document_id || args.documentId || args.id,
+      file_id: args.file_id || args.fileId,
       query: args.query,
       markdown: args.markdown ? "[markdown]" : undefined,
       text: args.text ? String(args.text).slice(0, 80) : undefined,
@@ -1414,6 +1455,9 @@ function fastDocsConfirm(toolCall, data) {
   if (/INSERT_TEXT_ACTION|UPDATE_DOCUMENT_MARKDOWN/i.test(slug)) {
     return `updated ${title}`;
   }
+  if (/GOOGLEDRIVE_TRASH_FILE/i.test(slug)) {
+    return `done — moved that doc to trash`;
+  }
   return null;
 }
 
@@ -1426,7 +1470,6 @@ export async function getChatReplyWithDocs(
   trackingId = null,
   composioUserId = null,
 ) {
-  // Unlinked users get Connect immediately — don't burn an LLM tool round.
   try {
     if (!(await hasDocsConnection(composioUserId))) {
       setPendingDocsIntent(composioUserId, userMessage);
@@ -1442,6 +1485,25 @@ export async function getChatReplyWithDocs(
       type: "docs_needs_connect",
       pendingMessage: userMessage,
     };
+  }
+
+  if (looksDocsDeleteRelated(userMessage)) {
+    try {
+      if (!(await hasActiveDriveConnection(composioUserId))) {
+        setPendingDocsIntent(composioUserId, userMessage);
+        return {
+          type: "drive_needs_connect",
+          pendingMessage: userMessage,
+        };
+      }
+    } catch (err) {
+      console.error("Drive connection precheck failed:", err.message);
+      setPendingDocsIntent(composioUserId, userMessage);
+      return {
+        type: "drive_needs_connect",
+        pendingMessage: userMessage,
+      };
+    }
   }
 
   let tools = [];
@@ -1467,11 +1529,12 @@ export async function getChatReplyWithDocs(
   });
 
   systemContent += `\n\nGoogle Docs — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
-- You CAN reach this user's real Google Docs through the tools in this request. Use them for create / search / read / append / update.
+- You CAN reach this user's real Google Docs through the tools in this request. Use them for create / search / read / append / update / delete.
 - Do NOT say you can't manage their docs. Do NOT invent a local notes feature — Google Docs only.
 - Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN when they want a doc with content; GOOGLEDOCS_CREATE_DOCUMENT for a blank titled doc.
 - Prefer GOOGLEDOCS_SEARCH_DOCUMENTS to find a doc by name, then GET_DOCUMENT_PLAINTEXT / GET_DOCUMENT_BY_ID to read.
 - For appending text, prefer GOOGLEDOCS_INSERT_TEXT_ACTION with append_to_end=true when you already have document_id.
+- To delete/remove a whole doc: search for it first if needed, then GOOGLEDRIVE_TRASH_FILE with file_id set to that document id (soft delete → trash, recoverable).
 - Only fulfill the latest user ask in this turn — don't invent extra docs from older chat.
 - If a detail you truly need is missing (e.g. which doc), ask in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about docs the way a friend would.
@@ -1552,6 +1615,16 @@ export async function getChatReplyWithDocs(
               pendingMessage: userMessage,
             };
           }
+          if (
+            /GOOGLEDRIVE_/i.test(toolCall?.function?.name || "") &&
+            !(await hasActiveDriveConnection(composioUserId))
+          ) {
+            setPendingDocsIntent(composioUserId, userMessage);
+            return {
+              type: "drive_needs_connect",
+              pendingMessage: userMessage,
+            };
+          }
         } catch (checkErr) {
           console.error("Docs connection check failed:", checkErr.message);
         }
@@ -1574,6 +1647,7 @@ export async function getChatReplyWithDocs(
 
   return DOCS_TROUBLE_REPLY;
 }
+
 
 function describeEvent(event) {
   switch (event.type) {
@@ -1713,7 +1787,8 @@ export async function decideMessage(
       if (
         docsReply &&
         typeof docsReply === "object" &&
-        docsReply.type === "docs_needs_connect"
+        (docsReply.type === "docs_needs_connect" ||
+          docsReply.type === "drive_needs_connect")
       ) {
         return docsReply;
       }
