@@ -2226,10 +2226,6 @@ function describeEvent(event) {
       return "A web search failed (weather/live info). Say you couldn't pull it up right now and they can try again in a moment — brief, not robotic.";
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
-    case "help_command":
-      return 'The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, Google Docs, and GitHub once connected. Say if those aren\'t linked yet, you\'ll show a Connect button under the chat when they ask. Example asks: "add dentist tomorrow at 5pm", "add buy milk to my tasks", "create a google doc called trip notes", "list my github repos", "create an issue on owner/repo". Also mention /about. Do NOT mention reminders — that feature does not exist.';
-    case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, Google Docs, and GitHub (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }

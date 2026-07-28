@@ -3,6 +3,15 @@ import { startGoogleTasksConnect } from "./lib/tasksConnect.js";
 import { startGoogleDocsConnect } from "./lib/docsConnect.js";
 import { startGithubConnect } from "./lib/githubConnect.js";
 
+const HELP_REPLY =
+  "i can chat, pull live info (weather/news/prices), remember useful stuff, and once linked — google calendar, tasks, docs, and github.\n\n" +
+  "try: add dentist friday 5pm · create a doc about ai in farming · list my github repos · weather in bangalore\n\n" +
+  "if something isn't linked yet i'll drop a connect button under the chat. /about if you want who i am.";
+
+const ABOUT_REPLY =
+  "elio — a personal assistant in telegram. remembers what you'd otherwise repeat, and actually does things through your connected tools instead of just talking about them.\n\n" +
+  "not a companion, not a therapist, not customer support. fast, a little dry, gets it done. still in beta.";
+
 export async function registerBotMenu(bot) {
   await bot.telegram.setMyCommands([
     { command: "help", description: "See what Elio can do" },
@@ -25,7 +34,10 @@ export function registerCommands(
 ) {
   bot.command("help", async (ctx) => {
     try {
-      await sendEventReply(ctx, { type: "help_command" }, "/help");
+      await ctx.reply(HELP_REPLY, {
+        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
+      });
     } catch (err) {
       console.error("Error:", err.message);
       await sendErrorReply(ctx, "/help");
@@ -34,7 +46,10 @@ export function registerCommands(
 
   bot.command("about", async (ctx) => {
     try {
-      await sendEventReply(ctx, { type: "about_command" }, "/about");
+      await ctx.reply(ABOUT_REPLY, {
+        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
+      });
     } catch (err) {
       console.error("Error:", err.message);
       await sendErrorReply(ctx, "/about");
