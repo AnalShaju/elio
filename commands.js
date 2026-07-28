@@ -1,6 +1,6 @@
 import { startGoogleCalendarConnect } from "./lib/calendarConnect.js";
 import { startGoogleTasksConnect } from "./lib/tasksConnect.js";
-import { startGoogleContactsConnect } from "./lib/contactsConnect.js";
+import { startGoogleDocsConnect } from "./lib/docsConnect.js";
 
 export async function registerBotMenu(bot) {
   await bot.telegram.setMyCommands([
@@ -8,10 +8,7 @@ export async function registerBotMenu(bot) {
     { command: "about", description: "Learn about Elio" },
     { command: "connect_calendar", description: "Connect your Google Calendar" },
     { command: "connect_tasks", description: "Connect your Google Tasks" },
-    {
-      command: "connect_contacts",
-      description: "Connect your Google Contacts",
-    },
+    { command: "connect_docs", description: "Connect your Google Docs" },
   ]);
 }
 
@@ -21,7 +18,7 @@ export function registerCommands(
   sendErrorReply,
   onCalendarConnect,
   onTasksConnect,
-  onContactsConnect,
+  onDocsConnect,
 ) {
   bot.command("help", async (ctx) => {
     try {
@@ -147,34 +144,34 @@ export function registerCommands(
     }
   });
 
-  bot.command("connect_contacts", async (ctx) => {
+  bot.command("connect_docs", async (ctx) => {
     try {
       const userId = String(ctx.from.id);
-      const started = await startGoogleContactsConnect(userId);
+      const started = await startGoogleDocsConnect(userId);
       if (started?.alreadyConnected) {
         await ctx.reply(
-          "you're already linked to google contacts — just tell me who to find or save",
+          "you're already linked to google docs — just tell me what to create or find",
         );
-        if (typeof onContactsConnect === "function") {
-          void onContactsConnect(ctx, started);
+        if (typeof onDocsConnect === "function") {
+          void onDocsConnect(ctx, started);
         }
         return;
       }
 
       if (!started?.link) {
-        console.error("connect_contacts: could not start OAuth link");
+        console.error("connect_docs: could not start OAuth link");
         await ctx.reply(
-          "couldn't start the contacts connection, try again in a bit",
+          "couldn't start the docs connection, try again in a bit",
         );
         return;
       }
 
       await ctx.reply(
-        "tap Connect below to link your google contacts — once you're done, i'll finish what you asked",
+        "tap Connect below to link your google docs — once you're done, i'll finish what you asked",
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "Connect Google Contacts", url: started.link }],
+              [{ text: "Connect Google Docs", url: started.link }],
             ],
           },
           disable_web_page_preview: true,
@@ -182,18 +179,18 @@ export function registerCommands(
         },
       );
 
-      if (typeof onContactsConnect === "function") {
-        void onContactsConnect(ctx, started);
+      if (typeof onDocsConnect === "function") {
+        void onDocsConnect(ctx, started);
       }
     } catch (err) {
       console.error(
-        "connect_contacts failed:",
+        "connect_docs failed:",
         err.message,
         err.cause?.message || "",
       );
       try {
         await ctx.reply(
-          "couldn't start the contacts connection, try again in a bit",
+          "couldn't start the docs connection, try again in a bit",
         );
       } catch {
         // give up

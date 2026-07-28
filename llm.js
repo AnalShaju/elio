@@ -4,15 +4,13 @@ import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { composio } from "./lib/composio.js";
 import { hasActiveCalendarConnection } from "./lib/calendarConnect.js";
-import {
-  hasActiveContactsConnection,
-} from "./lib/contactsConnect.js";
+import { hasActiveDocsConnection } from "./lib/docsConnect.js";
 import { hasActiveTasksConnection } from "./lib/tasksConnect.js";
 import { track } from "./lib/posthog.js";
 import {
   getCurrentCity,
   setPendingCalendarIntent,
-  setPendingContactsIntent,
+  setPendingDocsIntent,
   setPendingTasksIntent,
 } from "./lib/session.js";
 import { getUserTimezone } from "./supabase.js";
@@ -895,10 +893,26 @@ function looksTasksRelated(text) {
   ) {
     return false;
   }
-  // Contacts saves/lookups stay on the contacts path.
+  // Don't treat "add X to my contacts" as a tasks ask.
   if (
     /\b(contacts?|phone\s*book|address\s*book)\b/i.test(trimmed) &&
     !/\b(task|todo|to-?do|to do|checklist)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  // Don't treat google docs / document asks as tasks.
+  if (
+    /\b(google\s*docs?|documents?)\b/i.test(trimmed) &&
+    !/\b(task|todo|to-?do|to do|checklist)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  // "add this to my doc" should not hit the flexible tasks pattern.
+  if (
+    /\b(?:add|put|write|append)\b.+\b(?:to|on|in)\s+(?:my\s+)?docs?\b/i.test(
+      trimmed,
+    ) &&
+    !/\b(task|todo|to-?do|checklist)\b/i.test(trimmed)
   ) {
     return false;
   }
@@ -1184,189 +1198,158 @@ export async function getChatReplyWithTasks(
   return TASKS_TROUBLE_REPLY;
 }
 
-const CONTACTS_TOOLKIT = "googlecontacts";
+const DOCS_TOOLKIT = "googledocs";
 
-const CONTACTS_TOOL_SLUGS = [
-  "GOOGLECONTACTS_SEARCH_CONTACTS",
-  "GOOGLECONTACTS_GET_PERSON",
-  "GOOGLECONTACTS_LIST_CONNECTIONS",
-  "GOOGLECONTACTS_CREATE_CONTACT",
-  "GOOGLECONTACTS_UPDATE_CONTACT",
-  "GOOGLECONTACTS_DELETE_CONTACT",
+const DOCS_TOOL_SLUGS = [
+  "GOOGLEDOCS_CREATE_DOCUMENT",
+  "GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN",
+  "GOOGLEDOCS_SEARCH_DOCUMENTS",
+  "GOOGLEDOCS_GET_DOCUMENT_PLAINTEXT",
+  "GOOGLEDOCS_GET_DOCUMENT_BY_ID",
+  "GOOGLEDOCS_INSERT_TEXT_ACTION",
+  "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN",
 ];
-const CONTACTS_TOOLS_TTL_MS = 30 * 60 * 1000;
-const CONTACTS_MAX_ROUNDS = 2;
-const CONTACTS_TROUBLE_REPLY =
-  "couldn't get to your contacts just now — try me again in a bit?";
+const DOCS_TOOLS_TTL_MS = 30 * 60 * 1000;
+const DOCS_MAX_ROUNDS = 2;
+const DOCS_TROUBLE_REPLY =
+  "couldn't get to your google docs just now — try me again in a bit?";
 
-let contactsToolsCache = { fetchedAt: 0, tools: [] };
+let docsToolsCache = { fetchedAt: 0, tools: [] };
 
-function looksLikeContactsCapabilityRefusal(text) {
+function looksLikeDocsCapabilityRefusal(text) {
   const t = String(text || "").toLowerCase();
   if (!t.trim()) return false;
   return (
-    /can'?t (actually )?(add|save|create|access|use|reach|touch|edit|manage|see|check|read|view|list|find|look up).{0,40}(contact|phone|number|email)/.test(
+    /can'?t (actually )?(add|create|write|access|use|reach|touch|edit|manage|see|check|read|view|list|open).{0,40}(doc|document|google docs)/.test(
       t,
     ) ||
-    /don'?t (actually )?have (access to )?(.{0,20})(contact|phone book|address book)/.test(
+    /don'?t (actually )?have (access to )?(.{0,20})(google docs|document)/.test(
       t,
     ) ||
-    /no (way to|access to).{0,40}(contact|phone book|address book)/.test(t) ||
-    /connect (your )?google contacts? first/.test(t) ||
-    (/\bcontacts?\b/.test(t) && /from the (bot )?menu/.test(t))
+    /no (way to|access to).{0,40}(google docs|document)/.test(t) ||
+    /connect (your )?google docs? first/.test(t) ||
+    (/\b(docs?|documents?)\b/.test(t) && /from the (bot )?menu/.test(t))
   );
 }
 
-const CONTACT_HINTS = [
-  /\bcontacts?\b/i,
-  /\bphone\s*book\b/i,
-  /\baddress\s*book\b/i,
-  /\bgoogle contacts?\b/i,
-  /\b(?:save|add|create)\b.{0,40}\b(?:as\s+a\s+)?contact\b/i,
-  /\b(?:save|add|create)\b.{0,40}\b(?:to|in)\s+(?:my\s+)?contacts?\b/i,
-  /\b(?:update|edit|change|delete|remove)\b.{0,40}\bcontacts?\b/i,
-  /\b(?:find|search|look\s*up|get)\b.{0,40}\bcontacts?\b/i,
-  /\bwhat(?:'?s| is)\b.{0,30}\b(?:phone\s*)?number\b/i,
-  /\bwhat(?:'?s| is)\b.{0,30}\bemail\b/i,
-  /\b(?:show|list|check|see)\b.{0,30}\b(?:my\s+)?contacts?\b/i,
+const DOCS_HINTS = [
+  /\bgoogle\s*docs?\b/i,
+  /\bdocuments?\b/i,
+  /\b(?:create|make|write|start)\b.{0,30}\b(?:a\s+)?(?:new\s+)?(?:google\s*)?docs?\b/i,
+  /\b(?:create|make|write|start)\b.{0,30}\b(?:a\s+)?(?:new\s+)?documents?\b/i,
+  /\b(?:add|put|write|append)\b.+\b(?:to|on|in)\s+(?:my\s+)?(?:google\s*)?docs?\b/i,
+  /\b(?:find|search|open|read|show|get)\b.{0,40}\b(?:google\s*)?docs?\b/i,
+  /\b(?:find|search|open|read|show|get)\b.{0,40}\bdocuments?\b/i,
+  /\bwhat(?:'?s| is)\b.{0,30}\b(?:in|on)\b.{0,20}\b(?:my\s+)?(?:google\s*)?docs?\b/i,
 ];
 
-function looksContactsRelated(text) {
+function looksDocsRelated(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
 
-  // Casual "contact me" / "keep in contact" without a people-lookup intent.
+  // Bare "docs" slang without create/write/google/document intent — skip.
   if (
-    /\b(?:contact me|keep in contact|stay in contact|in contact with)\b/i.test(
+    /\bdocs?\b/i.test(trimmed) &&
+    !/\b(google\s*docs?|documents?|create|make|write|start|add|put|append|find|search|open|read|show|get)\b/i.test(
       trimmed,
     )
   ) {
-    const withoutCasual = trimmed
-      .replace(/\bcontact me\b/gi, " ")
-      .replace(/\b(?:keep|stay) in contact\b/gi, " ")
-      .replace(/\bin contact with\b/gi, " ");
-    if (!CONTACT_HINTS.some((pattern) => pattern.test(withoutCasual))) {
-      return false;
-    }
+    return false;
   }
 
-  // Pure calendar / tasks phrases stay on those paths.
   if (
     /\b(calend[ae]r|appoin\w*ment|meeting|g-?cal)\b/i.test(trimmed) &&
-    !/\b(contact|phone\s*book|address\s*book|phone\s*number)\b/i.test(trimmed)
+    !/\b(google\s*docs?|documents?)\b/i.test(trimmed)
   ) {
     return false;
   }
   if (
     /\b(task|todo|to-?do|checklist)\b/i.test(trimmed) &&
-    !/\b(contact|phone\s*book|address\s*book)\b/i.test(trimmed)
+    !/\b(google\s*docs?|documents?)\b/i.test(trimmed)
   ) {
     return false;
   }
 
-  return CONTACT_HINTS.some((pattern) => pattern.test(trimmed));
+  return DOCS_HINTS.some((pattern) => pattern.test(trimmed));
 }
 
-export { looksContactsRelated };
+export { looksDocsRelated };
 
-function wantsContactsTool(text) {
+function wantsDocsTool(text) {
   const t = String(text || "");
   return (
-    /\b(add|save|create|update|edit|change|delete|remove|find|search|look\s*up|list|show|check|see|get)\b/i.test(
+    /\b(create|make|write|start|add|put|append|find|search|open|read|show|get|update|edit)\b/i.test(
       t,
     ) ||
-    /\bwhat(?:'?s| is).{0,40}\b(?:number|email|phone)\b/i.test(t) ||
-    /\bcontacts?\b/i.test(t)
+    /\b(google\s*docs?|documents?)\b/i.test(t)
   );
 }
 
-async function fetchContactsTools(userId) {
+async function fetchDocsTools(userId) {
   if (!composio || !userId) return [];
 
   if (
-    contactsToolsCache.tools.length > 0 &&
-    Date.now() - contactsToolsCache.fetchedAt < CONTACTS_TOOLS_TTL_MS
+    docsToolsCache.tools.length > 0 &&
+    Date.now() - docsToolsCache.fetchedAt < DOCS_TOOLS_TTL_MS
   ) {
-    return contactsToolsCache.tools;
+    return docsToolsCache.tools;
   }
 
   const fetched = await composio.tools.get(String(userId), {
-    tools: CONTACTS_TOOL_SLUGS,
+    tools: DOCS_TOOL_SLUGS,
   });
   const tools = Array.isArray(fetched) ? fetched : [];
-  contactsToolsCache = { fetchedAt: Date.now(), tools };
+  docsToolsCache = { fetchedAt: Date.now(), tools };
   return tools;
 }
 
-async function hasContactsConnection(userId) {
-  return hasActiveContactsConnection(userId);
+async function hasDocsConnection(userId) {
+  return hasActiveDocsConnection(userId);
 }
 
-async function resolveContactsConnectedAccountId(userId) {
+async function resolveDocsConnectedAccountId(userId) {
   const accounts = await composio.connectedAccounts.list({
     userIds: [String(userId)],
-    toolkitSlugs: [CONTACTS_TOOLKIT],
+    toolkitSlugs: [DOCS_TOOLKIT],
     statuses: ["ACTIVE"],
   });
   return accounts?.items?.[0]?.id || null;
 }
 
-function extractContactResourceId(data) {
+function extractDocId(data) {
   if (!data || typeof data !== "object") return null;
   return (
-    data.resourceName ||
-    data.resource_name ||
+    data.documentId ||
+    data.document_id ||
     data.id ||
-    data.person?.resourceName ||
-    data.person?.resource_name ||
-    data.person?.id ||
-    data.contact?.resourceName ||
-    data.contact?.resource_name ||
-    data.contact?.id ||
-    data.response_data?.resourceName ||
-    data.response_data?.person?.resourceName ||
-    data.response?.resourceName ||
-    data.response?.person?.resourceName ||
+    data.docId ||
+    data.doc_id ||
+    data.document?.documentId ||
+    data.document?.id ||
+    data.response_data?.documentId ||
+    data.response_data?.id ||
+    data.response?.documentId ||
+    data.response?.id ||
     null
   );
 }
 
-function contactDisplayName(data, args) {
-  const fromNames = (names) => {
-    if (!Array.isArray(names) || names.length === 0) return null;
-    const n = names[0];
-    return (
-      n.displayName ||
-      n.display_name ||
-      [n.givenName || n.given_name, n.familyName || n.family_name]
-        .filter(Boolean)
-        .join(" ") ||
-      null
-    );
-  };
+function docDisplayTitle(data, args) {
   return (
-    fromNames(data?.names) ||
-    fromNames(data?.person?.names) ||
-    fromNames(data?.contact?.names) ||
-    fromNames(args?.names) ||
-    args?.givenName ||
-    args?.given_name ||
-    args?.displayName ||
+    data?.title ||
+    data?.document?.title ||
+    data?.name ||
+    args?.title ||
     args?.name ||
-    "that contact"
+    "that doc"
   );
 }
 
-async function runContactsTool(userId, toolCall) {
+async function runDocsTool(userId, toolCall) {
   const slug = toolCall?.function?.name;
-  if (!slug) throw new Error("contacts tool call arrived with no name");
+  if (!slug) throw new Error("docs tool call arrived with no name");
 
   const args = { ...parseToolArguments(toolCall) };
-  if (/CREATE_CONTACT|UPDATE_CONTACT/i.test(slug)) {
-    if (!args.personFields && !args.person_fields) {
-      args.personFields = "names,emailAddresses,phoneNumbers";
-    }
-  }
 
   const executeBody = {
     userId: String(userId),
@@ -1375,69 +1358,66 @@ async function runContactsTool(userId, toolCall) {
   };
 
   try {
-    const connectedAccountId = await resolveContactsConnectedAccountId(userId);
+    const connectedAccountId = await resolveDocsConnectedAccountId(userId);
     if (connectedAccountId) {
       executeBody.connectedAccountId = connectedAccountId;
     }
   } catch (err) {
-    console.error("Contacts connected-account resolve failed:", err.message);
+    console.error("Docs connected-account resolve failed:", err.message);
   }
 
   console.log(
-    "Contacts execute:",
+    "Docs execute:",
     slug,
     "userId=",
     userId,
     "args=",
     JSON.stringify({
+      title: args.title,
+      document_id: args.document_id || args.documentId || args.id,
       query: args.query,
-      resource_name: args.resource_name || args.resourceName,
-      personFields: args.personFields || args.person_fields,
-      names: args.names,
-      phoneNumbers: args.phoneNumbers || args.phone_numbers,
-      emailAddresses: args.emailAddresses || args.email_addresses,
+      markdown: args.markdown ? "[markdown]" : undefined,
+      text: args.text ? String(args.text).slice(0, 80) : undefined,
+      append_to_end: args.append_to_end,
     }),
   );
 
   const result = await composio.tools.execute(slug, executeBody);
 
   if (result?.successful === false) {
-    throw new Error(String(result?.error || "contacts tool failed"));
+    throw new Error(String(result?.error || "docs tool failed"));
   }
 
   const data = result?.data ?? {};
 
-  if (/CREATE_CONTACT|UPDATE_CONTACT/i.test(slug)) {
-    const resourceId = extractContactResourceId(data);
-    if (!resourceId) {
+  if (/CREATE_DOCUMENT/i.test(slug)) {
+    const docId = extractDocId(data);
+    if (!docId) {
       console.error(
-        "Contacts mutate returned no resource id:",
+        "Docs create returned no document id:",
         JSON.stringify(data).slice(0, 500),
       );
-      throw new Error("contacts tool returned no contact confirmation");
+      throw new Error("docs tool returned no document confirmation");
     }
   }
 
   return data;
 }
 
-function fastContactsConfirm(toolCall, data) {
+function fastDocsConfirm(toolCall, data) {
   const slug = toolCall?.function?.name || "";
   const args = parseToolArguments(toolCall);
-  const name = contactDisplayName(data, args);
-  if (/CREATE_CONTACT/i.test(slug)) {
-    return `got it — saved ${name} to your contacts`;
+  const title = docDisplayTitle(data, args);
+  if (/CREATE_DOCUMENT/i.test(slug)) {
+    return `got it — created ${title} in your google docs`;
   }
-  if (/UPDATE_CONTACT/i.test(slug)) {
-    return `updated ${name}`;
-  }
-  if (/DELETE_CONTACT/i.test(slug)) {
-    return `removed that from your contacts`;
+  if (/INSERT_TEXT_ACTION|UPDATE_DOCUMENT_MARKDOWN/i.test(slug)) {
+    return `updated ${title}`;
   }
   return null;
 }
 
-export async function getChatReplyWithContacts(
+export async function getChatReplyWithDocs(
   userMessage,
   history = [],
   memories = [],
@@ -1446,36 +1426,35 @@ export async function getChatReplyWithContacts(
   trackingId = null,
   composioUserId = null,
 ) {
-  // Unlinked users must get the Connect button immediately — don't burn an LLM
-  // tool round that times out into CONTACTS_TROUBLE_REPLY (no Connect CTA).
+  // Unlinked users get Connect immediately — don't burn an LLM tool round.
   try {
-    if (!(await hasContactsConnection(composioUserId))) {
-      setPendingContactsIntent(composioUserId, userMessage);
+    if (!(await hasDocsConnection(composioUserId))) {
+      setPendingDocsIntent(composioUserId, userMessage);
       return {
-        type: "contacts_needs_connect",
+        type: "docs_needs_connect",
         pendingMessage: userMessage,
       };
     }
   } catch (err) {
-    console.error("Contacts connection precheck failed:", err.message);
-    setPendingContactsIntent(composioUserId, userMessage);
+    console.error("Docs connection precheck failed:", err.message);
+    setPendingDocsIntent(composioUserId, userMessage);
     return {
-      type: "contacts_needs_connect",
+      type: "docs_needs_connect",
       pendingMessage: userMessage,
     };
   }
 
   let tools = [];
   try {
-    tools = await fetchContactsTools(composioUserId);
+    tools = await fetchDocsTools(composioUserId);
   } catch (err) {
-    console.error("Composio contacts tools unavailable:", err.message);
-    return CONTACTS_TROUBLE_REPLY;
+    console.error("Composio docs tools unavailable:", err.message);
+    return DOCS_TROUBLE_REPLY;
   }
 
   if (tools.length === 0) {
-    console.error("Composio returned no Google Contacts tools");
-    return CONTACTS_TROUBLE_REPLY;
+    console.error("Composio returned no Google Docs tools");
+    return DOCS_TROUBLE_REPLY;
   }
 
   const timezone = await resolveReplyTimezone(trackingId);
@@ -1487,15 +1466,16 @@ export async function getChatReplyWithContacts(
     timezone,
   });
 
-  systemContent += `\n\nGoogle Contacts — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
-- You CAN reach this user's real Google Contacts through the tools in this request. Use them for search / get / list / create / update / delete.
-- Do NOT say you can't manage their contacts. Do NOT invent a local address book — Google Contacts only.
-- For CREATE_CONTACT / UPDATE_CONTACT always pass personFields="names,emailAddresses,phoneNumbers" (or include whichever fields you set).
-- Prefer GOOGLECONTACTS_SEARCH_CONTACTS for "what's X's number/email" and GOOGLECONTACTS_LIST_CONNECTIONS when they ask to show contacts without a name.
-- Only fulfill the latest user ask in this turn — don't invent extra contacts from older chat.
-- If a detail you truly need is missing (e.g. phone vs email), ask in one short line instead of guessing.
-- Never mention tools, functions, APIs, or JSON. Talk about contacts the way a friend would.
-- Only confirm after a tool result shows a real resource name (or clear delete success). Never claim it worked if the tool failed.`;
+  systemContent += `\n\nGoogle Docs — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
+- You CAN reach this user's real Google Docs through the tools in this request. Use them for create / search / read / append / update.
+- Do NOT say you can't manage their docs. Do NOT invent a local notes feature — Google Docs only.
+- Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN when they want a doc with content; GOOGLEDOCS_CREATE_DOCUMENT for a blank titled doc.
+- Prefer GOOGLEDOCS_SEARCH_DOCUMENTS to find a doc by name, then GET_DOCUMENT_PLAINTEXT / GET_DOCUMENT_BY_ID to read.
+- For appending text, prefer GOOGLEDOCS_INSERT_TEXT_ACTION with append_to_end=true when you already have document_id.
+- Only fulfill the latest user ask in this turn — don't invent extra docs from older chat.
+- If a detail you truly need is missing (e.g. which doc), ask in one short line instead of guessing.
+- Never mention tools, functions, APIs, or JSON. Talk about docs the way a friend would.
+- Only confirm create after a tool result shows a real document id. Never claim it worked if the tool failed.`;
 
   const messages = [
     { role: "system", content: systemContent },
@@ -1505,10 +1485,10 @@ export async function getChatReplyWithContacts(
 
   let sawToolCall = false;
 
-  for (let round = 0; round < CONTACTS_MAX_ROUNDS; round++) {
-    const lastRound = round === CONTACTS_MAX_ROUNDS - 1;
+  for (let round = 0; round < DOCS_MAX_ROUNDS; round++) {
+    const lastRound = round === DOCS_MAX_ROUNDS - 1;
     const forceTool =
-      !sawToolCall && !lastRound && wantsContactsTool(userMessage);
+      !sawToolCall && !lastRound && wantsDocsTool(userMessage);
     const response = await callLlm(
       messages,
       lastRound ? 180 : 350,
@@ -1527,8 +1507,8 @@ export async function getChatReplyWithContacts(
         isUsableReply(reply) &&
         !looksTruncatedOutput(reply, response.finishReason)
       ) {
-        if (!sawToolCall && looksLikeContactsCapabilityRefusal(reply)) {
-          return CONTACTS_TROUBLE_REPLY;
+        if (!sawToolCall && looksLikeDocsCapabilityRefusal(reply)) {
+          return DOCS_TROUBLE_REPLY;
         }
         return reply;
       }
@@ -1548,35 +1528,32 @@ export async function getChatReplyWithContacts(
 
     for (const toolCall of toolCalls) {
       try {
-        const data = await runContactsTool(composioUserId, toolCall);
+        const data = await runDocsTool(composioUserId, toolCall);
         messages.push({
           role: "tool",
           tool_call_id: toolCall.id,
           content: JSON.stringify(data).slice(0, 4000),
         });
-        const fast = fastContactsConfirm(toolCall, data);
+        const fast = fastDocsConfirm(toolCall, data);
         if (fast) fastBits.push(fast);
         else allMutatesOk = false;
       } catch (err) {
         allMutatesOk = false;
         console.error(
-          `Contacts tool ${toolCall?.function?.name} failed:`,
+          `Docs tool ${toolCall?.function?.name} failed:`,
           err.message,
         );
 
         try {
-          if (!(await hasContactsConnection(composioUserId))) {
-            setPendingContactsIntent(composioUserId, userMessage);
+          if (!(await hasDocsConnection(composioUserId))) {
+            setPendingDocsIntent(composioUserId, userMessage);
             return {
-              type: "contacts_needs_connect",
+              type: "docs_needs_connect",
               pendingMessage: userMessage,
             };
           }
         } catch (checkErr) {
-          console.error(
-            "Contacts connection check failed:",
-            checkErr.message,
-          );
+          console.error("Docs connection check failed:", checkErr.message);
         }
 
         messages.push({
@@ -1584,7 +1561,7 @@ export async function getChatReplyWithContacts(
           tool_call_id: toolCall.id,
           content: JSON.stringify({
             failed: true,
-            note: "This contacts action did not go through. Tell the user it didn't work and they can try again shortly. Do not say it succeeded.",
+            note: "This docs action did not go through. Tell the user it didn't work and they can try again shortly. Do not say it succeeded.",
           }),
         });
       }
@@ -1595,7 +1572,7 @@ export async function getChatReplyWithContacts(
     }
   }
 
-  return CONTACTS_TROUBLE_REPLY;
+  return DOCS_TROUBLE_REPLY;
 }
 
 function describeEvent(event) {
@@ -1625,9 +1602,9 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, and Google Contacts once connected. Say if calendar/tasks/contacts aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"what's on my calendar\", \"add buy milk to my tasks\", \"what's on my task list\", \"save Maya's number 98xxx\", \"what's John's email\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, and Google Docs once connected. Say if calendar/tasks/docs aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"what's on my calendar\", \"add buy milk to my tasks\", \"what's on my task list\", \"create a google doc called trip notes\", \"add this to my doc\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
     case "about_command":
-      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, and Google Contacts (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
+      return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, and Google Docs (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
       return "Respond naturally to the user based on the conversation.";
   }
@@ -1679,8 +1656,8 @@ export async function decideMessage(
   // Telegram user id (ctx.from.id). Used only for Composio — not chat.id.
   composioUserId = null,
 ) {
-  // Tasks / Contacts / Calendar skip JSON routing so tool calls work.
-  // Priority: Tasks → Contacts → Calendar so list/contact phrases aren't stolen.
+  // Tasks / Docs / Calendar skip JSON routing so tool calls work.
+  // Priority: Tasks → Docs → Calendar.
   if (looksTasksRelated(userMessage)) {
     if (!composio) {
       console.error("Tasks request skipped: COMPOSIO_API_KEY is missing");
@@ -1714,17 +1691,17 @@ export async function decideMessage(
     }
   }
 
-  if (looksContactsRelated(userMessage)) {
+  if (looksDocsRelated(userMessage)) {
     if (!composio) {
-      console.error("Contacts request skipped: COMPOSIO_API_KEY is missing");
-      return { type: "chat", reply: CONTACTS_TROUBLE_REPLY };
+      console.error("Docs request skipped: COMPOSIO_API_KEY is missing");
+      return { type: "chat", reply: DOCS_TROUBLE_REPLY };
     }
     if (!composioUserId) {
-      console.error("Contacts request skipped: Telegram from.id is missing");
-      return { type: "chat", reply: CONTACTS_TROUBLE_REPLY };
+      console.error("Docs request skipped: Telegram from.id is missing");
+      return { type: "chat", reply: DOCS_TROUBLE_REPLY };
     }
     try {
-      const contactsReply = await getChatReplyWithContacts(
+      const docsReply = await getChatReplyWithDocs(
         userMessage,
         history,
         memories,
@@ -1734,16 +1711,16 @@ export async function decideMessage(
         composioUserId,
       );
       if (
-        contactsReply &&
-        typeof contactsReply === "object" &&
-        contactsReply.type === "contacts_needs_connect"
+        docsReply &&
+        typeof docsReply === "object" &&
+        docsReply.type === "docs_needs_connect"
       ) {
-        return contactsReply;
+        return docsReply;
       }
-      return { type: "chat", reply: contactsReply };
+      return { type: "chat", reply: docsReply };
     } catch (err) {
-      console.error("Contacts reply failed:", err.message);
-      return { type: "chat", reply: CONTACTS_TROUBLE_REPLY };
+      console.error("Docs reply failed:", err.message);
+      return { type: "chat", reply: DOCS_TROUBLE_REPLY };
     }
   }
 

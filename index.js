@@ -11,9 +11,9 @@ import {
   getPendingTasksIntent,
   setPendingTasksIntent,
   clearPendingTasksIntent,
-  getPendingContactsIntent,
-  setPendingContactsIntent,
-  clearPendingContactsIntent,
+  getPendingDocsIntent,
+  setPendingDocsIntent,
+  clearPendingDocsIntent,
 } from "./lib/session.js";
 import {
   hasActiveCalendarConnection,
@@ -24,20 +24,20 @@ import {
   startGoogleTasksConnect,
 } from "./lib/tasksConnect.js";
 import {
-  hasActiveContactsConnection,
-  startGoogleContactsConnect,
-} from "./lib/contactsConnect.js";
+  hasActiveDocsConnection,
+  startGoogleDocsConnect,
+} from "./lib/docsConnect.js";
 import {
   composeReply,
   decideMessage,
   getChatReply,
   getChatReplyWithCalendar,
   getChatReplyWithTasks,
-  getChatReplyWithContacts,
+  getChatReplyWithDocs,
   isUsableReply,
   looksCalendarRelated,
   looksTasksRelated,
-  looksContactsRelated,
+  looksDocsRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -340,6 +340,10 @@ async function fulfillRoutedDecision(
   }
 
   if (decision.type === "tasks_needs_connect") {
+    return decision;
+  }
+
+  if (decision.type === "docs_needs_connect") {
     return decision;
   }
 
@@ -745,17 +749,17 @@ async function handleTasksNeedsConnect(
   return "your google tasks aren't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
-function looksLikeContactsConnectAck(text) {
+function looksLikeDocsConnectAck(text) {
   return looksLikeCalendarConnectAck(text);
 }
 
-async function sendContactsConnectLink(ctx, link) {
+async function sendDocsConnectLink(ctx, link) {
   await ctx.reply(
-    "your google contacts aren't linked yet — tap Connect below and i'll finish what you asked right after",
+    "your google docs aren't linked yet — tap Connect below and i'll finish what you asked right after",
     {
       reply_markup: {
         inline_keyboard: [
-          [{ text: "Connect Google Contacts", url: link }],
+          [{ text: "Connect Google Docs", url: link }],
         ],
       },
       disable_web_page_preview: true,
@@ -764,7 +768,7 @@ async function sendContactsConnectLink(ctx, link) {
   );
 }
 
-async function resumePendingContactsAfterConnect(
+async function resumePendingDocsAfterConnect(
   ctx,
   started,
   {
@@ -779,14 +783,14 @@ async function resumePendingContactsAfterConnect(
   try {
     await started.waitForConnection(180000);
   } catch (err) {
-    console.error("Contacts OAuth wait ended:", err.message);
+    console.error("Docs OAuth wait ended:", err.message);
     return;
   }
 
-  const pending = getPendingContactsIntent(composioUserId);
+  const pending = getPendingDocsIntent(composioUserId);
   if (!pending) return;
 
-  clearPendingContactsIntent(composioUserId);
+  clearPendingDocsIntent(composioUserId);
 
   try {
     await ctx.sendChatAction("typing");
@@ -796,7 +800,7 @@ async function resumePendingContactsAfterConnect(
 
   let reply;
   try {
-    reply = await getChatReplyWithContacts(
+    reply = await getChatReplyWithDocs(
       pending,
       previousHistory,
       memories,
@@ -808,17 +812,17 @@ async function resumePendingContactsAfterConnect(
     if (
       reply &&
       typeof reply === "object" &&
-      reply.type === "contacts_needs_connect"
+      reply.type === "docs_needs_connect"
     ) {
-      reply = "still can't reach your contacts — try the connect link again?";
+      reply = "still can't reach your google docs — try the connect link again?";
     }
   } catch (err) {
-    console.error("Pending contacts resume failed:", err.message);
-    reply = "linked — but something glitched with that contact. say it again?";
+    console.error("Pending docs resume failed:", err.message);
+    reply = "linked — but something glitched with that doc. say it again?";
   }
 
   if (!isUsableReply(reply)) {
-    reply = "you're linked — want to say that contacts thing again?";
+    reply = "you're linked — want to say that docs thing again?";
   }
 
   try {
@@ -830,7 +834,7 @@ async function resumePendingContactsAfterConnect(
   await sendBubbles(ctx, reply, userName);
 }
 
-async function handleContactsNeedsConnect(
+async function handleDocsNeedsConnect(
   ctx,
   pendingMessage,
   {
@@ -842,20 +846,20 @@ async function handleContactsNeedsConnect(
     userName,
   },
 ) {
-  setPendingContactsIntent(composioUserId, pendingMessage);
+  setPendingDocsIntent(composioUserId, pendingMessage);
 
   let started = null;
   try {
-    started = await startGoogleContactsConnect(composioUserId);
+    started = await startGoogleDocsConnect(composioUserId);
   } catch (err) {
-    console.error("Contacts connect link failed:", err.message);
+    console.error("Docs connect link failed:", err.message);
   }
 
   if (!started?.link) {
     if (started?.alreadyConnected) {
-      clearPendingContactsIntent(composioUserId);
+      clearPendingDocsIntent(composioUserId);
       try {
-        const reply = await getChatReplyWithContacts(
+        const reply = await getChatReplyWithDocs(
           pendingMessage,
           previousHistory,
           memories,
@@ -869,18 +873,18 @@ async function handleContactsNeedsConnect(
           return reply;
         }
       } catch (err) {
-        console.error("Contacts after already-connected failed:", err.message);
+        console.error("Docs after already-connected failed:", err.message);
       }
     }
     const fallback =
-      "couldn't start the contacts connection — try again in a bit";
+      "couldn't start the docs connection — try again in a bit";
     await sendBubbles(ctx, fallback, userName);
     return fallback;
   }
 
-  await sendContactsConnectLink(ctx, started.link);
+  await sendDocsConnectLink(ctx, started.link);
 
-  void resumePendingContactsAfterConnect(ctx, started, {
+  void resumePendingDocsAfterConnect(ctx, started, {
     chatId,
     composioUserId,
     previousHistory,
@@ -889,7 +893,7 @@ async function handleContactsNeedsConnect(
     userName,
   });
 
-  return "your google contacts aren't linked yet — tap Connect below and i'll finish what you asked right after";
+  return "your google docs aren't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
 async function sendEventReply(ctx, event, userMessage = "") {
@@ -1045,28 +1049,28 @@ async function handleUserMessage(ctx, userMessage) {
     }
   }
 
-  // If they linked Google Contacts and still have a pending ask, finish that.
-  const pendingContacts = composioUserId
-    ? getPendingContactsIntent(composioUserId)
+  // If they linked Google Docs and still have a pending ask, finish that.
+  const pendingDocs = composioUserId
+    ? getPendingDocsIntent(composioUserId)
     : null;
-  if (!reply && pendingContacts) {
+  if (!reply && pendingDocs) {
     let connected = false;
     try {
-      connected = await hasActiveContactsConnection(composioUserId);
+      connected = await hasActiveDocsConnection(composioUserId);
     } catch (err) {
-      console.error("Contacts connection check failed:", err.message);
+      console.error("Docs connection check failed:", err.message);
     }
 
     if (connected) {
-      clearPendingContactsIntent(composioUserId);
+      clearPendingDocsIntent(composioUserId);
       const intent =
-        looksContactsRelated(userMessage) &&
-        !looksLikeContactsConnectAck(userMessage)
+        looksDocsRelated(userMessage) &&
+        !looksLikeDocsConnectAck(userMessage)
           ? userMessage
-          : pendingContacts;
+          : pendingDocs;
 
       try {
-        reply = await getChatReplyWithContacts(
+        reply = await getChatReplyWithDocs(
           intent,
           previousHistory,
           memories,
@@ -1078,9 +1082,9 @@ async function handleUserMessage(ctx, userMessage) {
         if (
           reply &&
           typeof reply === "object" &&
-          reply.type === "contacts_needs_connect"
+          reply.type === "docs_needs_connect"
         ) {
-          reply = await handleContactsNeedsConnect(ctx, intent, {
+          reply = await handleDocsNeedsConnect(ctx, intent, {
             chatId,
             composioUserId,
             previousHistory,
@@ -1090,7 +1094,7 @@ async function handleUserMessage(ctx, userMessage) {
           });
         }
       } catch (err) {
-        console.error("Pending contacts fulfill failed:", err.message);
+        console.error("Pending docs fulfill failed:", err.message);
         reply = null;
       }
     }
@@ -1205,8 +1209,8 @@ async function handleUserMessage(ctx, userMessage) {
           userName,
         },
       );
-    } else if (decision.type === "contacts_needs_connect") {
-      reply = await handleContactsNeedsConnect(
+    } else if (decision.type === "docs_needs_connect") {
+      reply = await handleDocsNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
         {
@@ -1403,9 +1407,9 @@ registerCommands(
     const { recentMessages, summary: conversationSummary } =
       await loadConversationContext(chatId);
     const userName = await getUserName(chatId);
-    const memories = await fetchMemories(chatId, "contacts", userName);
+    const memories = await fetchMemories(chatId, "docs", userName);
 
-    await resumePendingContactsAfterConnect(ctx, started, {
+    await resumePendingDocsAfterConnect(ctx, started, {
       chatId,
       composioUserId,
       previousHistory: recentMessages,
