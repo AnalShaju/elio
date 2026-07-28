@@ -474,7 +474,8 @@ const CALENDAR_TOOL_SLUGS = [
   "GOOGLECALENDAR_FIND_FREE_SLOTS",
 ];
 const CALENDAR_TOOLS_TTL_MS = 30 * 60 * 1000;
-const CALENDAR_MAX_ROUNDS = 2;
+// Need room for find-then-act (list → update/delete) before a final text round.
+const CALENDAR_MAX_ROUNDS = 4;
 const CALENDAR_TROUBLE_REPLY =
   "couldn't get to your calendar just now — try me again in a bit?";
 
@@ -780,7 +781,7 @@ export async function getChatReplyWithCalendar(
       !sawToolCall && !lastRound && wantsCalendarTool(userMessage);
     const response = await callLlm(
       messages,
-      lastRound ? 180 : 350,
+      lastRound ? 220 : 500,
       0.4,
       TIMEOUT_MS,
       false,
@@ -861,7 +862,9 @@ const TASK_TOOL_SLUGS = [
   "GOOGLETASKS_DELETE_TASK",
 ];
 const TASKS_TOOLS_TTL_MS = 30 * 60 * 1000;
-const TASKS_MAX_ROUNDS = 2;
+// Remove/complete needs list (find id) then mutate — 2 rounds was too few
+// because the last round is text-only (tool_choice none).
+const TASKS_MAX_ROUNDS = 4;
 const TASKS_TROUBLE_REPLY =
   "couldn't get to your tasks just now — try me again in a bit?";
 
@@ -980,15 +983,78 @@ async function resolveTasksConnectedAccountId(userId) {
   return accounts?.items?.[0]?.id || null;
 }
 
+function normalizeTasksToolArguments(slug, args) {
+  const out = { ...(args && typeof args === "object" ? args : {}) };
+
+  // Composio schemas mix snake_case and camelCase across tools.
+  const listId =
+    out.tasklist_id || out.tasklistId || out.taskListId || out.task_list_id;
+  if (listId) {
+    out.tasklist_id = listId;
+    out.tasklistId = listId;
+    out.taskListId = listId;
+  }
+
+  const taskId = out.task_id || out.taskId || out.id;
+  if (taskId && /DELETE_TASK|PATCH_TASK|GET_TASK/i.test(String(slug || ""))) {
+    out.task_id = taskId;
+    out.taskId = taskId;
+  }
+
+  if (/INSERT_TASK|PATCH_TASK|DELETE_TASK|LIST_TASKS|GET_TASK/i.test(String(slug || ""))) {
+    if (!out.tasklist_id && !out.tasklistId && !out.taskListId) {
+      out.tasklist_id = "@default";
+      out.tasklistId = "@default";
+      out.taskListId = "@default";
+    }
+  }
+
+  return out;
+}
+
+function compactTasksToolData(slug, data) {
+  if (!/LIST_TASK|LIST_ALL_TASKS/i.test(String(slug || ""))) return data;
+
+  const items =
+    (Array.isArray(data) && data) ||
+    data?.items ||
+    data?.tasks ||
+    data?.data?.items ||
+    data?.response_data?.items ||
+    data?.details ||
+    [];
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return { count: 0, tasks: [], note: "No tasks found." };
+  }
+
+  const tasks = items
+    .filter((t) => t && typeof t === "object")
+    .map((t) => ({
+      id: t.id || t.task_id || t.taskId || null,
+      title: t.title || null,
+      status: t.status || null,
+      due: t.due || null,
+      tasklist_id:
+        t.tasklist_id || t.tasklistId || t.taskListId || "@default",
+    }))
+    .filter((t) => t.id || t.title);
+
+  return {
+    count: tasks.length,
+    tasks,
+    note: "Use task id + tasklist_id for PATCH/DELETE. Do not invent ids.",
+  };
+}
+
 async function runTasksTool(userId, toolCall) {
   const slug = toolCall?.function?.name;
   if (!slug) throw new Error("tasks tool call arrived with no name");
 
-  const args = { ...parseToolArguments(toolCall) };
-  if (/INSERT_TASK|PATCH_TASK|DELETE_TASK|LIST_TASKS|GET_TASK/i.test(slug)) {
-    if (!args.tasklist_id && !args.taskListId && !args.tasklistId) {
-      args.tasklist_id = "@default";
-    }
+  const args = normalizeTasksToolArguments(slug, parseToolArguments(toolCall));
+
+  if (/DELETE_TASK|PATCH_TASK/i.test(slug) && !args.task_id && !args.taskId) {
+    throw new Error("tasks mutate missing task_id — list tasks first");
   }
 
   const executeBody = {
@@ -1030,8 +1096,7 @@ async function runTasksTool(userId, toolCall) {
 
   const data = result?.data ?? {};
 
-  if (/INSERT_TASK|PATCH_TASK|DELETE_TASK/i.test(slug)) {
-    // Composio nests the Google Task under data.task
+  if (/INSERT_TASK|PATCH_TASK/i.test(slug)) {
     const taskId =
       data.id ||
       data.task?.id ||
@@ -1041,7 +1106,7 @@ async function runTasksTool(userId, toolCall) {
       data.response_data?.task?.id ||
       data.response?.id ||
       data.response?.task?.id;
-    if (!taskId && !/DELETE_TASK/i.test(slug)) {
+    if (!taskId) {
       console.error(
         "Tasks mutate returned no task id:",
         JSON.stringify(data).slice(0, 500),
@@ -1050,7 +1115,16 @@ async function runTasksTool(userId, toolCall) {
     }
   }
 
-  return data;
+  // Google Tasks DELETE often returns an empty body — treat API success as enough.
+  if (/DELETE_TASK/i.test(slug)) {
+    return {
+      deleted: true,
+      task_id: args.task_id || args.taskId,
+      tasklist_id: args.tasklist_id || args.tasklistId || "@default",
+    };
+  }
+
+  return compactTasksToolData(slug, data);
 }
 
 function fastTasksConfirm(toolCall, data) {
@@ -1068,7 +1142,9 @@ function fastTasksConfirm(toolCall, data) {
     return `updated ${title}`;
   }
   if (/DELETE_TASK/i.test(slug)) {
-    return `removed that from your tasks`;
+    return data?.deleted
+      ? `removed that from your tasks`
+      : null;
   }
   return null;
 }
@@ -1107,7 +1183,9 @@ export async function getChatReplyWithTasks(
   systemContent += `\n\nGoogle Tasks — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Tasks through the tools in this request. Use them for add / list / complete / update / delete.
 - Do NOT say you can't manage their tasks. Do NOT invent a local reminder feature — reminders do not exist. Google Tasks only.
-- For INSERT/PATCH/DELETE/LIST_TASKS use tasklist_id="@default" unless you already know another list id. Prefer GOOGLETASKS_LIST_ALL_TASKS when they ask what's on their tasks without naming a list.
+- For INSERT/PATCH/DELETE/LIST_TASKS use tasklist_id="@default" (also send tasklistId="@default" if the schema wants camelCase) unless you already know another list id. Prefer GOOGLETASKS_LIST_ALL_TASKS when finding a task by title or listing without a list name.
+- To remove/delete a task: LIST_ALL_TASKS (or LIST_TASKS) first, match the title, then DELETE_TASK with that task's real id + tasklist_id. Never claim it was removed unless DELETE_TASK succeeded. Never invent a task id.
+- "done / finished / complete X" → PATCH_TASK status=completed. "remove / delete X" → DELETE_TASK after listing.
 - Only fulfill the latest user ask in this turn — don't invent extra tasks from older chat.
 - For due dates, work from the current date/time above (timezone ${timezone}).
 - If a detail you truly need is missing, ask in one short line instead of guessing.
@@ -1121,13 +1199,17 @@ export async function getChatReplyWithTasks(
   ];
 
   let sawToolCall = false;
+  let sawSuccessfulDelete = false;
+  const userAskedRemove =
+    /\b(remove|delete|clear|trash)\b/i.test(userMessage) &&
+    /\b(task|todo|to-?do|list)\b/i.test(userMessage);
 
   for (let round = 0; round < TASKS_MAX_ROUNDS; round++) {
     const lastRound = round === TASKS_MAX_ROUNDS - 1;
     const forceTool = !sawToolCall && !lastRound && wantsTasksTool(userMessage);
     const response = await callLlm(
       messages,
-      lastRound ? 180 : 350,
+      lastRound ? 220 : 500,
       0.4,
       TIMEOUT_MS,
       false,
@@ -1145,6 +1227,14 @@ export async function getChatReplyWithTasks(
       ) {
         if (!sawToolCall && looksLikeTasksCapabilityRefusal(reply)) {
           return TASKS_TROUBLE_REPLY;
+        }
+        // Block fake "removed" replies when DELETE never succeeded.
+        if (
+          userAskedRemove &&
+          !sawSuccessfulDelete &&
+          /\b(removed|deleted|cleared)\b/i.test(reply)
+        ) {
+          return "couldn't remove that just now — try again?";
         }
         return reply;
       }
@@ -1164,8 +1254,11 @@ export async function getChatReplyWithTasks(
         messages.push({
           role: "tool",
           tool_call_id: toolCall.id,
-          content: JSON.stringify(data).slice(0, 4000),
+          content: JSON.stringify(data).slice(0, 8000),
         });
+        if (/DELETE_TASK/i.test(toolCall?.function?.name || "") && data?.deleted) {
+          sawSuccessfulDelete = true;
+        }
         const fast = fastTasksConfirm(toolCall, data);
         if (fast) fastBits.push(fast);
         else allMutatesOk = false;
@@ -1222,7 +1315,7 @@ const DOCS_TOOL_SLUGS = [
   "GOOGLEDRIVE_TRASH_FILE",
 ];
 const DOCS_TOOLS_TTL_MS = 30 * 60 * 1000;
-const DOCS_MAX_ROUNDS = 2;
+const DOCS_MAX_ROUNDS = 4;
 const DOCS_TROUBLE_REPLY =
   "couldn't get to your google docs just now — try me again in a bit?";
 
@@ -1422,18 +1515,17 @@ function normalizeDocsToolArguments(slug, args) {
     delete out.content;
     delete out.text;
     delete out.body;
-  }
-
-  if (
-    /CREATE_DOCUMENT$/i.test(String(slug || "")) ||
-    /CREATE_DOCUMENT[^_]/i.test(String(slug || ""))
-  ) {
+  } else if (/CREATE_DOCUMENT/i.test(String(slug || ""))) {
     if (
       !out.text &&
       (out.markdown_text || out.markdown || out.content || out.body)
     ) {
       out.text = out.markdown_text || out.markdown || out.content || out.body;
     }
+  }
+
+  if (/CREATE_DOCUMENT/i.test(String(slug || "")) && !out.title) {
+    out.title = "Untitled";
   }
 
   return out;
@@ -1502,11 +1594,23 @@ async function runDocsTool(userId, toolCall) {
   if (/CREATE_DOCUMENT/i.test(slug)) {
     const docId = extractDocId(data);
     if (!docId) {
-      console.error(
-        "Docs create returned no document id:",
-        JSON.stringify(data).slice(0, 500),
+      // Some Composio payloads omit id but still created — accept title/url.
+      const maybeOk =
+        data?.title ||
+        data?.document?.title ||
+        data?.documentUrl ||
+        data?.document_url ||
+        data?.url;
+      if (!maybeOk) {
+        console.error(
+          "Docs create returned no document id:",
+          JSON.stringify(data).slice(0, 500),
+        );
+        throw new Error("docs tool returned no document confirmation");
+      }
+      console.warn(
+        "Docs create missing id but has title/url — treating as success",
       );
-      throw new Error("docs tool returned no document confirmation");
     }
   }
 
@@ -1599,7 +1703,8 @@ export async function getChatReplyWithDocs(
   systemContent += `\n\nGoogle Docs — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Docs through the tools in this request. Use them for create / search / read / append / update / delete.
 - Do NOT say you can't manage their docs. Do NOT invent a local notes feature — Google Docs only.
-- Prefer GOOGLEDOCS_CREATE_DOCUMENT when they want a titled doc with plain sentences/paragraphs (pass title + text). Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN only when they ask for markdown formatting (pass title + markdown_text).
+- Prefer GOOGLEDOCS_CREATE_DOCUMENT when they want a titled doc with plain sentences/paragraphs (pass title + text with the full body in the same call). Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN only when they ask for markdown formatting (pass title + markdown_text).
+- For "create a report/doc about X in N lines" — write those N lines yourself into text/markdown_text and create in one tool call. Do not ask permission.
 - Prefer GOOGLEDOCS_SEARCH_DOCUMENTS to find a doc by name, then GET_DOCUMENT_PLAINTEXT / GET_DOCUMENT_BY_ID to read.
 - For appending text, prefer GOOGLEDOCS_INSERT_TEXT_ACTION with append_to_end=true when you already have document_id.
 - To delete/remove a whole doc: search for it first if needed, then GOOGLEDRIVE_TRASH_FILE with file_id set to that document id (soft delete → trash, recoverable).
@@ -1621,7 +1726,7 @@ export async function getChatReplyWithDocs(
     const forceTool = !sawToolCall && !lastRound && wantsDocsTool(userMessage);
     const response = await callLlm(
       messages,
-      lastRound ? 180 : 350,
+      lastRound ? 220 : 900,
       0.4,
       TIMEOUT_MS,
       false,
@@ -1724,7 +1829,7 @@ const GITHUB_TOOL_SLUGS = [
   "GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS",
 ];
 const GITHUB_TOOLS_TTL_MS = 30 * 60 * 1000;
-const GITHUB_MAX_ROUNDS = 2;
+const GITHUB_MAX_ROUNDS = 4;
 const GITHUB_TROUBLE_REPLY =
   "couldn't get to your github just now — try me again in a bit?";
 
@@ -2119,7 +2224,7 @@ export async function getChatReplyWithGithub(
       !sawToolCall && !lastRound && wantsGithubTool(userMessage);
     const response = await callLlm(
       messages,
-      lastRound ? 180 : 350,
+      lastRound ? 220 : 500,
       0.4,
       TIMEOUT_MS,
       false,
