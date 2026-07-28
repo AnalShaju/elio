@@ -1726,7 +1726,8 @@ export async function getChatReplyWithDocs(
     const forceTool = !sawToolCall && !lastRound && wantsDocsTool(userMessage);
     const response = await callLlm(
       messages,
-      lastRound ? 220 : 900,
+      // Tool rounds need room for title + a useful doc body in one create call.
+      lastRound ? 300 : 2000,
       0.4,
       TIMEOUT_MS,
       false,
