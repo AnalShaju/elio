@@ -1346,7 +1346,7 @@ async function resolveDriveConnectedAccountId(userId) {
 
 function extractDocId(data) {
   if (!data || typeof data !== "object") return null;
-  return (
+  const direct =
     data.documentId ||
     data.document_id ||
     data.id ||
@@ -1358,8 +1358,30 @@ function extractDocId(data) {
     data.response_data?.id ||
     data.response?.documentId ||
     data.response?.id ||
-    null
-  );
+    null;
+  if (direct) return direct;
+
+  // Nested Composio wrappers / Drive file payloads.
+  for (const key of ["data", "details", "response_data", "response", "document", "file"]) {
+    const nested = data[key];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const found = extractDocId(nested);
+      if (found) return found;
+    }
+  }
+
+  const link =
+    data.documentUrl ||
+    data.document_url ||
+    data.html_url ||
+    data.url ||
+    data.response_data?.documentUrl ||
+    null;
+  if (typeof link === "string") {
+    const m = link.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+    if (m) return m[1];
+  }
+  return null;
 }
 
 function docDisplayTitle(data, args) {
@@ -1373,11 +1395,34 @@ function docDisplayTitle(data, args) {
   );
 }
 
+function normalizeDocsToolArguments(slug, args) {
+  const out = { ...(args && typeof args === "object" ? args : {}) };
+
+  if (/CREATE_DOCUMENT_MARKDOWN/i.test(String(slug || ""))) {
+    if (!out.markdown_text) {
+      out.markdown_text =
+        out.markdown || out.content || out.text || out.body || "";
+    }
+    delete out.markdown;
+    delete out.content;
+    delete out.text;
+    delete out.body;
+  }
+
+  if (/CREATE_DOCUMENT$/i.test(String(slug || "")) || /CREATE_DOCUMENT[^_]/i.test(String(slug || ""))) {
+    if (!out.text && (out.markdown_text || out.markdown || out.content || out.body)) {
+      out.text = out.markdown_text || out.markdown || out.content || out.body;
+    }
+  }
+
+  return out;
+}
+
 async function runDocsTool(userId, toolCall) {
   const slug = toolCall?.function?.name;
   if (!slug) throw new Error("docs tool call arrived with no name");
 
-  const args = { ...parseToolArguments(toolCall) };
+  const args = normalizeDocsToolArguments(slug, parseToolArguments(toolCall));
 
   if (/GOOGLEDRIVE_TRASH_FILE/i.test(slug)) {
     if (!args.file_id && !args.fileId) {
@@ -1419,7 +1464,7 @@ async function runDocsTool(userId, toolCall) {
       document_id: args.document_id || args.documentId || args.id,
       file_id: args.file_id || args.fileId,
       query: args.query,
-      markdown: args.markdown ? "[markdown]" : undefined,
+      markdown_text: args.markdown_text ? "[markdown]" : undefined,
       text: args.text ? String(args.text).slice(0, 80) : undefined,
       append_to_end: args.append_to_end,
     }),
@@ -1533,7 +1578,7 @@ export async function getChatReplyWithDocs(
   systemContent += `\n\nGoogle Docs — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Docs through the tools in this request. Use them for create / search / read / append / update / delete.
 - Do NOT say you can't manage their docs. Do NOT invent a local notes feature — Google Docs only.
-- Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN when they want a doc with content; GOOGLEDOCS_CREATE_DOCUMENT for a blank titled doc.
+- Prefer GOOGLEDOCS_CREATE_DOCUMENT when they want a titled doc with plain sentences/paragraphs (pass title + text). Prefer GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN only when they ask for markdown formatting (pass title + markdown_text).
 - Prefer GOOGLEDOCS_SEARCH_DOCUMENTS to find a doc by name, then GET_DOCUMENT_PLAINTEXT / GET_DOCUMENT_BY_ID to read.
 - For appending text, prefer GOOGLEDOCS_INSERT_TEXT_ACTION with append_to_end=true when you already have document_id.
 - To delete/remove a whole doc: search for it first if needed, then GOOGLEDRIVE_TRASH_FILE with file_id set to that document id (soft delete → trash, recoverable).
@@ -1796,51 +1841,161 @@ function extractGithubIssueNumber(data) {
   );
 }
 
+function extractGithubRepoArray(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== "object") return [];
+  for (const key of [
+    "repositories",
+    "repos",
+    "items",
+    "data",
+    "details",
+    "response_data",
+    "response",
+  ]) {
+    const v = data[key];
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === "object") {
+      const nested = extractGithubRepoArray(v);
+      if (nested.length) return nested;
+    }
+  }
+  return [];
+}
+
+function compactGithubRepos(repos) {
+  return (Array.isArray(repos) ? repos : [])
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      full_name: r.full_name || r.fullName || r.name || null,
+      name: r.name || null,
+      private: Boolean(r.private),
+      description: r.description ? String(r.description).slice(0, 120) : null,
+      html_url: r.html_url || r.htmlUrl || r.url || null,
+    }))
+    .filter((r) => r.full_name || r.name);
+}
+
+function compactGithubToolData(slug, data) {
+  if (/LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))) {
+    const repositories = compactGithubRepos(extractGithubRepoArray(data));
+    return {
+      count: repositories.length,
+      may_have_more: Boolean(data?.may_have_more),
+      repositories,
+      note: "Use count as the number of repos returned. Do not invent a different total. If may_have_more is true, say you are showing the first count and there may be more.",
+    };
+  }
+
+  if (/GET_THE_AUTHENTICATED_USER/i.test(String(slug || ""))) {
+    const u = data?.response_data || data?.response || data?.data || data || {};
+    const publicRepos = Number(u.public_repos ?? u.publicRepos ?? 0) || 0;
+    const ownedPrivate =
+      Number(u.owned_private_repos ?? u.ownedPrivateRepos ?? 0) || 0;
+    const totalPrivate =
+      Number(u.total_private_repos ?? u.totalPrivateRepos ?? ownedPrivate) ||
+      0;
+    return {
+      login: u.login || null,
+      name: u.name || null,
+      public_repos: publicRepos,
+      owned_private_repos: ownedPrivate,
+      total_private_repos: totalPrivate,
+      owned_repos_total: publicRepos + ownedPrivate,
+      note: "owned_repos_total is public_repos + owned_private_repos (repos this user owns). Do not confuse with collaborator-only repos.",
+    };
+  }
+
+  return data;
+}
+
+function normalizeGithubToolArguments(slug, args) {
+  const out = { ...(args && typeof args === "object" ? args : {}) };
+  if (/LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))) {
+    // Default API page size is 30 — without this the model often under-counts.
+    const per = Number(out.per_page ?? out.perPage);
+    out.per_page = Number.isFinite(per) && per > 0 ? Math.min(per, 100) : 100;
+    if (!out.type) out.type = "all";
+    if (!out.page) out.page = 1;
+  }
+  return out;
+}
+
 async function runGithubTool(userId, toolCall) {
   const slug = toolCall?.function?.name;
   if (!slug) throw new Error("github tool call arrived with no name");
 
-  const args = { ...parseToolArguments(toolCall) };
+  const args = normalizeGithubToolArguments(slug, parseToolArguments(toolCall));
 
-  const executeBody = {
-    userId: String(userId),
-    arguments: args,
-    dangerouslySkipVersionCheck: true,
-  };
-
+  let connectedAccountId = null;
   try {
-    const connectedAccountId = await resolveGithubConnectedAccountId(userId);
-    if (connectedAccountId) {
-      executeBody.connectedAccountId = connectedAccountId;
-    }
+    connectedAccountId = await resolveGithubConnectedAccountId(userId);
   } catch (err) {
     console.error("Github connected-account resolve failed:", err.message);
   }
 
-  console.log(
-    "Github execute:",
-    slug,
-    "userId=",
-    userId,
-    "args=",
-    JSON.stringify({
-      owner: args.owner,
-      repo: args.repo,
-      title: args.title,
-      issue_number: args.issue_number || args.issueNumber,
-      body: args.body ? String(args.body).slice(0, 80) : undefined,
-      q: args.q || args.query,
-      state: args.state,
-    }),
-  );
+  async function executeOnce(pageArgs) {
+    const executeBody = {
+      userId: String(userId),
+      arguments: pageArgs,
+      dangerouslySkipVersionCheck: true,
+    };
+    if (connectedAccountId) {
+      executeBody.connectedAccountId = connectedAccountId;
+    }
 
-  const result = await composio.tools.execute(slug, executeBody);
+    console.log(
+      "Github execute:",
+      slug,
+      "userId=",
+      userId,
+      "args=",
+      JSON.stringify({
+        owner: pageArgs.owner,
+        repo: pageArgs.repo,
+        title: pageArgs.title,
+        issue_number: pageArgs.issue_number || pageArgs.issueNumber,
+        body: pageArgs.body ? String(pageArgs.body).slice(0, 80) : undefined,
+        q: pageArgs.q || pageArgs.query,
+        state: pageArgs.state,
+        type: pageArgs.type,
+        per_page: pageArgs.per_page,
+        page: pageArgs.page,
+      }),
+    );
 
-  if (result?.successful === false) {
-    throw new Error(String(result?.error || "github tool failed"));
+    const result = await composio.tools.execute(slug, executeBody);
+    if (result?.successful === false) {
+      throw new Error(String(result?.error || "github tool failed"));
+    }
+    return result?.data ?? {};
   }
 
-  const data = result?.data ?? {};
+  // Paginate list-repos so "how many repos" isn't stuck on the first 30/100.
+  if (/LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(slug)) {
+    const perPage = Number(args.per_page) || 100;
+    const all = [];
+    let mayHaveMore = false;
+    const maxPages = 5;
+    for (let page = 1; page <= maxPages; page++) {
+      const data = await executeOnce({ ...args, per_page: perPage, page });
+      const batch = extractGithubRepoArray(data);
+      all.push(...batch);
+      if (batch.length < perPage) {
+        mayHaveMore = false;
+        break;
+      }
+      if (page === maxPages) {
+        mayHaveMore = true;
+      }
+    }
+    return compactGithubToolData(slug, {
+      repositories: all,
+      may_have_more: mayHaveMore,
+    });
+  }
+
+  const data = await executeOnce(args);
 
   if (/CREATE_AN_ISSUE$/i.test(slug) || /CREATE_AN_ISSUE[^_]/i.test(slug)) {
     const num = extractGithubIssueNumber(data);
@@ -1853,7 +2008,7 @@ async function runGithubTool(userId, toolCall) {
     }
   }
 
-  return data;
+  return compactGithubToolData(slug, data);
 }
 
 function fastGithubConfirm(toolCall, data) {
@@ -1926,7 +2081,8 @@ export async function getChatReplyWithGithub(
   systemContent += `\n\nGitHub — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real GitHub through the tools in this request. Use them for repos / issues / PRs.
 - Do NOT say you can't manage their github. Do NOT invent fake repos or issue numbers.
-- Prefer GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER for "my repos", GITHUB_CREATE_AN_ISSUE for new issues (need owner + repo + title), GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS to find issues/PRs.
+- Prefer GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER for "my repos" / "how many repos". Prefer GITHUB_GET_THE_AUTHENTICATED_USER when they only want owned-repo totals (owned_repos_total). Prefer GITHUB_CREATE_AN_ISSUE for new issues (need owner + repo + title), GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS to find issues/PRs.
+- For list-repos tool results: the count field is the real number returned — never invent or round a different total. If may_have_more is true, say there may be more beyond that count. Name a few repos; don't dump every name if the list is long.
 - For CREATE_AN_ISSUE you need owner and repo — if missing, ask in one short line.
 - Only fulfill the latest user ask in this turn.
 - Never mention tools, functions, APIs, or JSON. Talk about github the way a friend would.
@@ -1987,7 +2143,8 @@ export async function getChatReplyWithGithub(
         messages.push({
           role: "tool",
           tool_call_id: toolCall.id,
-          content: JSON.stringify(data).slice(0, 4000),
+          // Compact list payloads already; still cap so huge pages can't blow context.
+          content: JSON.stringify(data).slice(0, 12000),
         });
         const fast = fastGithubConfirm(toolCall, data);
         if (fast) fastBits.push(fast);
