@@ -29,9 +29,10 @@ const SYSTEM_PROMPT = readFileSync(
 ).trim();
 
 const API_URL = "https://openrouter.ai/api/v1/chat/completions";
-const MODEL =
-  process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
-const TIMEOUT_MS = 20000;
+const MODEL = (process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4-pro").trim();
+// DeepSeek Pro is slower than Flash — especially with tools / thinking.
+const TIMEOUT_MS = Number(process.env.OPENROUTER_TIMEOUT_MS) || 45000;
+const IS_DEEPSEEK = /deepseek/i.test(MODEL);
 
 const PLAIN_TEXT_SUFFIX = `
 
@@ -43,9 +44,19 @@ const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 async function llmReply(messages, maxTokens = 350, trackingId = null) {
   // One primary attempt — a second full LLM round-trip only on soft failure /
   // truncated scrap (e.g. "ro" from a cut-off JSON reply), not on every call.
-  const first = await callLlm(messages, maxTokens, 0.6, TIMEOUT_MS, false, trackingId);
+  const first = await callLlm(
+    messages,
+    maxTokens,
+    0.6,
+    TIMEOUT_MS,
+    false,
+    trackingId,
+  );
   const reply = cleanReply(first.content);
-  if (isUsableReply(reply) && !looksTruncatedOutput(reply, first.finishReason)) {
+  if (
+    isUsableReply(reply) &&
+    !looksTruncatedOutput(reply, first.finishReason)
+  ) {
     return reply;
   }
 
@@ -58,7 +69,10 @@ async function llmReply(messages, maxTokens = 350, trackingId = null) {
     trackingId,
   );
   const retryReply = cleanReply(retry.content);
-  if (isUsableReply(retryReply) && !looksTruncatedOutput(retryReply, retry.finishReason)) {
+  if (
+    isUsableReply(retryReply) &&
+    !looksTruncatedOutput(retryReply, retry.finishReason)
+  ) {
     return retryReply;
   }
 
@@ -136,12 +150,12 @@ function recoverReplyFromJsonLike(raw) {
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "");
 
-  const replyFieldClosed = /"(?:reply|response|message|text)"\s*:\s*"(?:[^"\\]|\\.)*"/i.test(
-    stripped,
-  );
+  const replyFieldClosed =
+    /"(?:reply|response|message|text)"\s*:\s*"(?:[^"\\]|\\.)*"/i.test(stripped);
   const jsonClosed =
     stripped.endsWith("}") &&
-    (stripped.match(/\{/g) || []).length <= (stripped.match(/\}/g) || []).length;
+    (stripped.match(/\{/g) || []).length <=
+      (stripped.match(/\}/g) || []).length;
 
   const balanced = closeUnclosedJson(stripped);
   if (balanced) {
@@ -210,8 +224,7 @@ function closeUnclosedJson(text) {
 
 function extractReplyFromJsonObject(obj) {
   if (!obj || typeof obj !== "object") return null;
-  const text =
-    obj.reply ?? obj.response ?? obj.message ?? obj.text ?? null;
+  const text = obj.reply ?? obj.response ?? obj.message ?? obj.text ?? null;
   if (!text) return null;
   const trimmed = String(text).trim();
   return trimmed && !isBareJsonShell(trimmed) ? trimmed : null;
@@ -426,13 +439,16 @@ export async function getChatReply(
   trackingId = null,
 ) {
   const timezone = await resolveReplyTimezone(trackingId);
-  const systemContent = appendContextToSystem(SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX, {
-    memories,
-    conversationSummary,
-    userName,
-    currentCity: getCurrentCity(trackingId),
-    timezone,
-  });
+  const systemContent = appendContextToSystem(
+    SYSTEM_PROMPT + PLAIN_TEXT_SUFFIX,
+    {
+      memories,
+      conversationSummary,
+      userName,
+      currentCity: getCurrentCity(trackingId),
+      timezone,
+    },
+  );
 
   const messages = [
     { role: "system", content: systemContent },
@@ -581,7 +597,9 @@ function normalizeCalendarToolArguments(slug, args, timezone) {
     out.calendar_id = "primary";
   }
 
-  if (/CREATE_EVENT|UPDATE_EVENT|PATCH_EVENT|QUICK_ADD/i.test(String(slug || ""))) {
+  if (
+    /CREATE_EVENT|UPDATE_EVENT|PATCH_EVENT|QUICK_ADD/i.test(String(slug || ""))
+  ) {
     if (!out.timezone) out.timezone = tz;
     // Meet links often fail on personal Gmail and can abort the whole create.
     if (out.create_meeting_room === undefined) out.create_meeting_room = false;
@@ -788,11 +806,7 @@ export async function getChatReplyWithCalendar(
 
     sawToolCall = true;
 
-    messages.push({
-      role: "assistant",
-      content: response.content || null,
-      tool_calls: toolCalls,
-    });
+    messages.push(assistantToolTurnMessage(response, toolCalls));
 
     for (const toolCall of toolCalls) {
       try {
@@ -817,10 +831,7 @@ export async function getChatReplyWithCalendar(
             };
           }
         } catch (checkErr) {
-          console.error(
-            "Calendar connection check failed:",
-            checkErr.message,
-          );
+          console.error("Calendar connection check failed:", checkErr.message);
         }
 
         messages.push({
@@ -930,7 +941,9 @@ function wantsTasksTool(text) {
     /\b(add|create|put|delete|remove|mark|complete|finish|list|show|check|see)\b/i.test(
       t,
     ) ||
-    /\bwhat(?:'?s| is| are).{0,40}\b(?:tasks?|todos?|to-?dos?|list)\b/i.test(t) ||
+    /\bwhat(?:'?s| is| are).{0,40}\b(?:tasks?|todos?|to-?dos?|list)\b/i.test(
+      t,
+    ) ||
     /\b(?:tasks?|todos?|to-?dos?)\b/i.test(t) ||
     /\b(?:add|put|create)\s+.+\s+(?:to|on)\s+my\s+\w+/i.test(t)
   );
@@ -1043,8 +1056,7 @@ async function runTasksTool(userId, toolCall) {
 function fastTasksConfirm(toolCall, data) {
   const slug = toolCall?.function?.name || "";
   const args = parseToolArguments(toolCall);
-  const title =
-    data?.task?.title || args.title || data?.title || "that";
+  const title = data?.task?.title || args.title || data?.title || "that";
   if (/INSERT_TASK/i.test(slug)) {
     return `got it — added ${title} to your tasks`;
   }
@@ -1112,8 +1124,7 @@ export async function getChatReplyWithTasks(
 
   for (let round = 0; round < TASKS_MAX_ROUNDS; round++) {
     const lastRound = round === TASKS_MAX_ROUNDS - 1;
-    const forceTool =
-      !sawToolCall && !lastRound && wantsTasksTool(userMessage);
+    const forceTool = !sawToolCall && !lastRound && wantsTasksTool(userMessage);
     const response = await callLlm(
       messages,
       lastRound ? 180 : 350,
@@ -1142,11 +1153,7 @@ export async function getChatReplyWithTasks(
 
     sawToolCall = true;
 
-    messages.push({
-      role: "assistant",
-      content: response.content || null,
-      tool_calls: toolCalls,
-    });
+    messages.push(assistantToolTurnMessage(response, toolCalls));
 
     const fastBits = [];
     let allMutatesOk = true;
@@ -1254,7 +1261,9 @@ function looksDocsDeleteRelated(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
   return (
-    /\b(?:delete|remove|trash)\b.{0,50}\b(?:google\s*)?docs?\b/i.test(trimmed) ||
+    /\b(?:delete|remove|trash)\b.{0,50}\b(?:google\s*)?docs?\b/i.test(
+      trimmed,
+    ) ||
     /\b(?:delete|remove|trash)\b.{0,50}\bdocuments?\b/i.test(trimmed) ||
     /\b(?:delete|remove|trash)\b.{0,40}\b(?:that|the|my)\b.{0,20}\bdocs?\b/i.test(
       trimmed,
@@ -1299,8 +1308,7 @@ function wantsDocsTool(text) {
   return (
     /\b(create|make|write|start|add|put|append|find|search|open|read|show|get|update|edit|delete|remove|trash)\b/i.test(
       t,
-    ) ||
-    /\b(google\s*docs?|documents?)\b/i.test(t)
+    ) || /\b(google\s*docs?|documents?)\b/i.test(t)
   );
 }
 
@@ -1362,7 +1370,14 @@ function extractDocId(data) {
   if (direct) return direct;
 
   // Nested Composio wrappers / Drive file payloads.
-  for (const key of ["data", "details", "response_data", "response", "document", "file"]) {
+  for (const key of [
+    "data",
+    "details",
+    "response_data",
+    "response",
+    "document",
+    "file",
+  ]) {
     const nested = data[key];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) {
       const found = extractDocId(nested);
@@ -1409,8 +1424,14 @@ function normalizeDocsToolArguments(slug, args) {
     delete out.body;
   }
 
-  if (/CREATE_DOCUMENT$/i.test(String(slug || "")) || /CREATE_DOCUMENT[^_]/i.test(String(slug || ""))) {
-    if (!out.text && (out.markdown_text || out.markdown || out.content || out.body)) {
+  if (
+    /CREATE_DOCUMENT$/i.test(String(slug || "")) ||
+    /CREATE_DOCUMENT[^_]/i.test(String(slug || ""))
+  ) {
+    if (
+      !out.text &&
+      (out.markdown_text || out.markdown || out.content || out.body)
+    ) {
       out.text = out.markdown_text || out.markdown || out.content || out.body;
     }
   }
@@ -1597,8 +1618,7 @@ export async function getChatReplyWithDocs(
 
   for (let round = 0; round < DOCS_MAX_ROUNDS; round++) {
     const lastRound = round === DOCS_MAX_ROUNDS - 1;
-    const forceTool =
-      !sawToolCall && !lastRound && wantsDocsTool(userMessage);
+    const forceTool = !sawToolCall && !lastRound && wantsDocsTool(userMessage);
     const response = await callLlm(
       messages,
       lastRound ? 180 : 350,
@@ -1627,11 +1647,7 @@ export async function getChatReplyWithDocs(
 
     sawToolCall = true;
 
-    messages.push({
-      role: "assistant",
-      content: response.content || null,
-      tool_calls: toolCalls,
-    });
+    messages.push(assistantToolTurnMessage(response, toolCalls));
 
     const fastBits = [];
     let allMutatesOk = true;
@@ -1694,7 +1710,6 @@ export async function getChatReplyWithDocs(
 
   return DOCS_TROUBLE_REPLY;
 }
-
 
 const GITHUB_TOOLKIT = "github";
 
@@ -1794,8 +1809,7 @@ function wantsGithubTool(text) {
   return (
     /\b(create|open|file|list|show|see|check|find|search|close|comment|get)\b/i.test(
       t,
-    ) ||
-    /\b(github|repos?|repository|issue|pr|pull\s*request)\b/i.test(t)
+    ) || /\b(github|repos?|repository|issue|pr|pull\s*request)\b/i.test(t)
   );
 }
 
@@ -1877,7 +1891,9 @@ function compactGithubRepos(repos) {
 }
 
 function compactGithubToolData(slug, data) {
-  if (/LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))) {
+  if (
+    /LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))
+  ) {
     const repositories = compactGithubRepos(extractGithubRepoArray(data));
     return {
       count: repositories.length,
@@ -1893,8 +1909,7 @@ function compactGithubToolData(slug, data) {
     const ownedPrivate =
       Number(u.owned_private_repos ?? u.ownedPrivateRepos ?? 0) || 0;
     const totalPrivate =
-      Number(u.total_private_repos ?? u.totalPrivateRepos ?? ownedPrivate) ||
-      0;
+      Number(u.total_private_repos ?? u.totalPrivateRepos ?? ownedPrivate) || 0;
     return {
       login: u.login || null,
       name: u.name || null,
@@ -1911,7 +1926,9 @@ function compactGithubToolData(slug, data) {
 
 function normalizeGithubToolArguments(slug, args) {
   const out = { ...(args && typeof args === "object" ? args : {}) };
-  if (/LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))) {
+  if (
+    /LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER/i.test(String(slug || ""))
+  ) {
     // Default API page size is 30 — without this the model often under-counts.
     const per = Number(out.per_page ?? out.perPage);
     out.per_page = Number.isFinite(per) && per > 0 ? Math.min(per, 100) : 100;
@@ -2128,11 +2145,7 @@ export async function getChatReplyWithGithub(
 
     sawToolCall = true;
 
-    messages.push({
-      role: "assistant",
-      content: response.content || null,
-      tool_calls: toolCalls,
-    });
+    messages.push(assistantToolTurnMessage(response, toolCalls));
 
     const fastBits = [];
     let allMutatesOk = true;
@@ -2187,7 +2200,6 @@ export async function getChatReplyWithGithub(
   return GITHUB_TROUBLE_REPLY;
 }
 
-
 function describeEvent(event) {
   switch (event.type) {
     case "name_unknown":
@@ -2215,7 +2227,7 @@ function describeEvent(event) {
     case "routing_unclear":
       return "You didn't quite understand their message. Ask them to rephrase or respond naturally to what you can gather.";
     case "help_command":
-      return "The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, Google Docs, and GitHub once connected. Say if those aren't linked yet, you'll show a Connect button under the chat when they ask. Example asks: \"add dentist tomorrow at 5pm\", \"add buy milk to my tasks\", \"create a google doc called trip notes\", \"list my github repos\", \"create an issue on owner/repo\". Also mention /about. Do NOT mention reminders — that feature does not exist.";
+      return 'The user sent /help. Explain what you can do: chat, web search for live info, remember things about them, Google Calendar, Google Tasks, Google Docs, and GitHub once connected. Say if those aren\'t linked yet, you\'ll show a Connect button under the chat when they ask. Example asks: "add dentist tomorrow at 5pm", "add buy milk to my tasks", "create a google doc called trip notes", "list my github repos", "create an issue on owner/repo". Also mention /about. Do NOT mention reminders — that feature does not exist.';
     case "about_command":
       return "The user sent /about. Explain who you are — Elio, personal AI companion in Telegram, not a generic chatbot. Mention memory, search, Google Calendar, Google Tasks, Google Docs, and GitHub (Connect button when needed), friendly tone. Do NOT mention reminders. Note you're in beta.";
     default:
@@ -2338,7 +2350,6 @@ export async function decideMessage(
     }
   }
 
-
   if (looksGithubRelated(userMessage)) {
     if (!composio) {
       console.error("Github request skipped: COMPOSIO_API_KEY is missing");
@@ -2374,9 +2385,7 @@ export async function decideMessage(
 
   if (looksCalendarRelated(userMessage)) {
     if (!composio) {
-      console.error(
-        "Calendar request skipped: COMPOSIO_API_KEY is missing",
-      );
+      console.error("Calendar request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
     }
 
@@ -2683,10 +2692,18 @@ export function isUsableReply(reply) {
   if (/^(null|\[null\]|undefined)$/i.test(t)) return false;
 
   // Drop truncated scraps ("ro", "th", "a") — real short replies are allowlisted.
-  const bubbles = t.split("|").map((b) => b.trim()).filter(Boolean);
+  const bubbles = t
+    .split("|")
+    .map((b) => b.trim())
+    .filter(Boolean);
   if (bubbles.length === 0) return false;
-  if (bubbles.every((b) => b.length <= 3 && !isAllowedShortReply(b))) return false;
-  if (bubbles.length === 1 && bubbles[0].length <= 2 && !isAllowedShortReply(bubbles[0])) {
+  if (bubbles.every((b) => b.length <= 3 && !isAllowedShortReply(b)))
+    return false;
+  if (
+    bubbles.length === 1 &&
+    bubbles[0].length <= 2 &&
+    !isAllowedShortReply(bubbles[0])
+  ) {
     return false;
   }
   return true;
@@ -2771,6 +2788,20 @@ function withCachedSystemMessages(messages) {
   });
 }
 
+// DeepSeek V4 thinking mode requires reasoning_content to be echoed back on
+// any assistant turn that made tool_calls — otherwise the next request 400s.
+function assistantToolTurnMessage(response, toolCalls) {
+  const msg = {
+    role: "assistant",
+    content: response.content || null,
+    tool_calls: toolCalls,
+  };
+  if (response.reasoningContent) {
+    msg.reasoning_content = response.reasoningContent;
+  }
+  return msg;
+}
+
 async function callLlm(
   messages,
   maxTokens = 150,
@@ -2801,6 +2832,13 @@ async function callLlm(
   if (tools?.length) {
     payload.tools = tools;
     payload.tool_choice = toolChoice;
+  }
+
+  // Keep Telegram snappy: disable DeepSeek thinking unless explicitly enabled.
+  // Tool loops still round-trip reasoning_content if the provider returns it.
+  if (IS_DEEPSEEK) {
+    const effort = (process.env.OPENROUTER_REASONING_EFFORT || "none").trim();
+    payload.reasoning = { effort };
   }
 
   const body = JSON.stringify(payload);
@@ -2847,8 +2885,14 @@ async function callLlm(
         });
       }
 
+      const reasoningContent =
+        message?.reasoning_content ||
+        (typeof message?.reasoning === "string" ? message.reasoning : null) ||
+        null;
+
       return {
         content: message?.content || "",
+        reasoningContent,
         toolCalls: message?.tool_calls || [],
         finishReason: data.choices?.[0]?.finish_reason || null,
       };
