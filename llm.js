@@ -38,7 +38,7 @@ const IS_DEEPSEEK = /deepseek/i.test(MODEL);
 const PLAIN_TEXT_SUFFIX = `
 
 CRITICAL OUTPUT FORMAT — HARD RULE:
-Output ONLY the plain message text the user should read on Telegram. Never JSON. Never a code fence. Never keys like "type", "action", "reply". Never wrap in braces { }. If your first character would be "{", stop and start over with the actual message. Use "|" only to split bubbles. Nothing else about the reply's structure — just the words.`;
+Output ONLY the plain message text the user should read on Telegram. Never JSON. Never a code fence. Never keys like "type", "action", "reply". Never wrap in braces { }. If your first character would be "{", stop and start over with the actual message. Use "|" only to split bubbles when the parts say different things — never send two bubbles that repeat the same confirmation. Nothing else about the reply's structure — just the words.`;
 
 const LAST_RESORT_REPLY = "hey — something glitched on my end. try again?";
 
@@ -237,13 +237,96 @@ function normalizeBubbleSeparators(text) {
     .replace(/\|{2,}/g, "|");
 }
 
+function normalizeForBubbleCompare(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/\bremind(?:ers?|ing|ed)?\b/g, "remind")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const BUBBLE_STOPWORDS = new Set([
+  "and",
+  "the",
+  "for",
+  "you",
+  "your",
+  "to",
+  "a",
+  "an",
+  "set",
+  "got",
+  "it",
+  "done",
+  "added",
+  "okay",
+  "ok",
+  "sure",
+  "yep",
+  "with",
+  "that",
+  "this",
+]);
+
+// Near-duplicate success lines ("added X" / "done — X") must not become two Telegram bubbles.
+function bubblesNearDuplicate(a, b) {
+  const na = normalizeForBubbleCompare(a);
+  const nb = normalizeForBubbleCompare(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (
+    na.length >= 12 &&
+    nb.length >= 12 &&
+    (na.includes(nb) || nb.includes(na))
+  ) {
+    return true;
+  }
+  const ta = [
+    ...new Set(
+      na
+        .split(" ")
+        .filter((w) => w.length > 2 && !BUBBLE_STOPWORDS.has(w)),
+    ),
+  ];
+  const tb = new Set(
+    nb.split(" ").filter((w) => w.length > 2 && !BUBBLE_STOPWORDS.has(w)),
+  );
+  if (ta.length === 0 || tb.size === 0) return false;
+  let inter = 0;
+  for (const w of ta) if (tb.has(w)) inter++;
+  return inter / Math.min(ta.length, tb.size) >= 0.55;
+}
+
 export function splitIntoBubbles(reply) {
   if (!isUsableReply(reply)) return [];
 
-  return normalizeBubbleSeparators(String(reply))
+  const bubbles = normalizeBubbleSeparators(String(reply))
     .split("|")
     .map((b) => b.trim())
     .filter((b) => b && (b.length > 3 || isAllowedShortReply(b)));
+
+  const unique = [];
+  for (const bubble of bubbles) {
+    if (unique.some((prev) => bubblesNearDuplicate(prev, bubble))) continue;
+    unique.push(bubble);
+  }
+  return unique;
+}
+
+function joinUniqueToolReplies(parts) {
+  const usable = (Array.isArray(parts) ? parts : []).filter(
+    (p) => typeof p === "string" && isUsableReply(p),
+  );
+  const unique = [];
+  for (const part of usable) {
+    if (unique.some((prev) => bubblesNearDuplicate(prev, part))) continue;
+    unique.push(part.trim());
+  }
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return unique[0];
+  // One Telegram message — avoid "|" so we don't reintroduce double bubbles.
+  return unique.join(". ");
 }
 
 function tryExtractJsonReply(stripped) {
@@ -521,6 +604,9 @@ const CALENDAR_HINTS = [
   /\bbook\s+(?:a|an|me)\b/i,
   /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:calen|agenda|schedule)/i,
   /\b(?:show|list|check|see)\b.{0,30}\b(?:calen|agenda|schedule|events?)\b/i,
+  // "dentist friday 5pm" / "lunch tomorrow at 1" — day + clock time.
+  /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|tomorrow|today|tonight)\b.{0,40}\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
+  /\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b.{0,40}\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|tomorrow|today)\b/i,
 ];
 
 function looksCalendarRelated(text) {
@@ -757,12 +843,13 @@ export async function getChatReplyWithCalendar(
   systemContent += `\n\nGoogle Calendar — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Calendar through the tools in this request. Use them for add / move / cancel / check.
 - Do NOT say you can't add to their calendar. Do NOT say you can't see their events. Do NOT tell them to open the calendar app instead. Do NOT offer reminders as a substitute — reminders do not exist.
+- If the user also asks to be reminded / set a task, ONLY handle the calendar event here. Confirm the event only — do not invent a reminder confirmation.
 - To answer "what's on my calendar" / "what are in my calendar", call GOOGLECALENDAR_EVENTS_LIST or GOOGLECALENDAR_FIND_EVENT and summarize the real results.
 - Work out "tomorrow", "next friday", "8pm" from the current date and time above.
 - For CREATE/UPDATE always send: timezone="${timezone}", calendar_id="primary", create_meeting_room=false, and start_datetime as naive local ISO like 2026-07-27T17:00:00 (no Z, no offset). If duration is missing, use event_duration_hour=1.
 - If a detail you truly need is missing, ask for it in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about the calendar the way a friend would.
-- Only confirm after a tool result shows a real event id/link. Never claim it worked if the tool failed.`;
+- Only confirm after a tool result shows a real event id/link. Never claim it worked if the tool failed. One short confirmation — do not repeat it in a second bubble.`;
 
   const messages = [
     { role: "system", content: systemContent },
@@ -893,6 +980,9 @@ const TASK_HINTS = [
   /\bto do\b/i,
   /\bchecklist\b/i,
   /\bgoogle tasks?\b/i,
+  // "remind me the day before" → Google Tasks (no separate reminder system).
+  /\bremind(?:ers?|ing|ed)?\b/i,
+  /\bremind me\b/i,
   // Flexible: "add milk to my todo/task/list/stuff" — any "add X to/on my Y"
   /\b(?:add|put|create)\s+.+\s+(?:to|on)\s+my\s+\w+/i,
   /\b(?:mark|complete|finish|check off).{0,40}\b(?:as\s+)?(?:done|complete|completed)\b/i,
@@ -904,10 +994,11 @@ const TASK_HINTS = [
 function looksTasksRelated(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
-  // Pure calendar phrases stay on the calendar path.
+  // Pure calendar phrases stay on the calendar path — unless they also ask
+  // to be reminded / have a task side.
   if (
     /\b(calend[ae]r|appoin\w*ment|meeting|g-?cal)\b/i.test(trimmed) &&
-    !/\b(task|todo|to-?do|to do|list|checklist)\b/i.test(trimmed)
+    !/\b(task|todo|to-?do|to do|list|checklist|remind)\b/i.test(trimmed)
   ) {
     return false;
   }
@@ -960,7 +1051,7 @@ export { looksTasksRelated };
 function wantsTasksTool(text) {
   const t = String(text || "");
   return (
-    /\b(add|create|put|delete|remove|mark|complete|finish|list|show|check|see)\b/i.test(
+    /\b(add|create|put|delete|remove|mark|complete|finish|list|show|check|see|remind)\b/i.test(
       t,
     ) ||
     /\bwhat(?:'?s| is| are).{0,40}\b(?:tasks?|todos?|to-?dos?|list)\b/i.test(
@@ -1201,7 +1292,8 @@ export async function getChatReplyWithTasks(
 
   systemContent += `\n\nGoogle Tasks — HARD OVERRIDE (beats any earlier "tools / nothing else" line):
 - You CAN reach this user's real Google Tasks through the tools in this request. Use them for add / list / complete / update / delete.
-- Do NOT say you can't manage their tasks. Do NOT invent a local reminder feature — reminders do not exist. Google Tasks only.
+- Do NOT say you can't manage their tasks. Do NOT invent a local reminder feature — reminders do not exist. Google Tasks only. "Remind me …" means create a Google Task with a due date.
+- If the user also asked to put something on the calendar, ONLY handle the reminder/task here (e.g. due the day before). Do not claim you created a calendar event.
 - For INSERT/PATCH/DELETE/LIST_TASKS use tasklist_id="@default" (also send tasklistId="@default" if the schema wants camelCase) unless you already know another list id. Prefer GOOGLETASKS_LIST_ALL_TASKS when finding a task by title or listing without a list name.
 - To remove/delete a task: LIST_ALL_TASKS (or LIST_TASKS) first, match the title, then DELETE_TASK with that task's real id + tasklist_id. Never claim it was removed unless DELETE_TASK succeeded. Never invent a task id.
 - "done / finished / complete X" → PATCH_TASK status=completed. "remove / delete X" → DELETE_TASK after listing.
@@ -1209,7 +1301,7 @@ export async function getChatReplyWithTasks(
 - For due dates, work from the current date/time above (timezone ${timezone}).
 - If a detail you truly need is missing, ask in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about tasks the way a friend would.
-- Only confirm after a tool result shows a real task id (or clear delete success). Never claim it worked if the tool failed.`;
+- Only confirm after a tool result shows a real task id (or clear delete success). Never claim it worked if the tool failed. One short confirmation — do not repeat it in a second bubble.`;
 
   const messages = [
     { role: "system", content: systemContent },
@@ -2920,6 +3012,64 @@ export async function decideMessage(
   // Telegram user id (ctx.from.id). Used only for Composio — not chat.id.
   composioUserId = null,
 ) {
+  // Calendar + Tasks in one ask (e.g. "dentist friday 5pm, remind me the day before").
+  // Run calendar first, then tasks, and return one combined confirmation.
+  if (looksCalendarRelated(userMessage) && looksTasksRelated(userMessage)) {
+    if (!composio) {
+      console.error("Calendar+Tasks request skipped: COMPOSIO_API_KEY is missing");
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
+    }
+    if (!composioUserId) {
+      console.error("Calendar+Tasks request skipped: Telegram from.id is missing");
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
+    }
+    try {
+      const calendarReply = await getChatReplyWithCalendar(
+        userMessage,
+        history,
+        memories,
+        conversationSummary,
+        userName,
+        trackingId,
+        composioUserId,
+      );
+      if (
+        calendarReply &&
+        typeof calendarReply === "object" &&
+        calendarReply.type === "calendar_needs_connect"
+      ) {
+        return calendarReply;
+      }
+
+      const tasksReply = await getChatReplyWithTasks(
+        userMessage,
+        history,
+        memories,
+        conversationSummary,
+        userName,
+        trackingId,
+        composioUserId,
+      );
+      if (
+        tasksReply &&
+        typeof tasksReply === "object" &&
+        tasksReply.type === "tasks_needs_connect"
+      ) {
+        return tasksReply;
+      }
+
+      const combined = joinUniqueToolReplies([calendarReply, tasksReply]);
+      if (combined) return { type: "chat", reply: combined };
+      return {
+        type: "chat",
+        reply: calendarReply || tasksReply || CALENDAR_TROUBLE_REPLY,
+      };
+    } catch (err) {
+      console.error("Calendar+Tasks reply failed:", err.message);
+      return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
+    }
+  }
+
   // Tasks / Docs / Calendar skip JSON routing so tool calls work.
   // Priority: Tasks → Docs → GitHub → Drive → Calendar.
   if (looksTasksRelated(userMessage)) {
@@ -3187,7 +3337,7 @@ Location priority for "here" / "my city" / "my area" / vague location words in s
 3. If both are absent, chat-route and ask which city — never guess from stored memories.
 Stored memories or the compressed summary about a city are ONLY a fallback when the current conversation says nothing about location. A city in stored memory that CONFLICTS with the current-city fact must be ignored.
 
-There is NO reminder / scheduled-ping feature. If the user asks to be reminded or pinged later, reply as chat — be honest that you can't set reminders, and offer to help another way (talk it through, search something, remember a preference). Never invent a confirmation that a reminder was set.
+There is NO separate reminder / scheduled-ping feature. If the user asks to be reminded or pinged later, that is a Google Tasks ask (tool routing handles it) — do NOT invent a confirmation that a reminder was set in chat-only mode, and do NOT claim you can't help; the tasks/calendar tool paths cover it.
 
 Multi-intent examples:
 - "what's the weather in Bangalore and also how's your day" → {"type":"multi","actions":[{"type":"search","query":"weather Bangalore"},{"type":"chat","reply":"..."}]}

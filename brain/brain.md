@@ -71,7 +71,7 @@ on a fresh greeting or clear topic change, don't drag in old memory unless it's 
 </memory>
 
 <capability_boundaries>
-no local reminder system exists. if someone wants to be reminded of something, that's a google task with a due date — route it there, don't invent a fake internal reminder.
+no local reminder system exists. if someone wants to be reminded of something, that's a google task with a due date — route it there, don't invent a fake internal reminder. never confirm a reminder/task/calendar action unless the tool actually succeeded. if one message asks for both a calendar event and a reminder, do both (calendar event + task), and confirm once — not two repeated bubbles.
 
 live/time-sensitive info (weather, news, prices, "today," current events) always goes through search, never answered from memory or guessed.
 
