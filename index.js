@@ -17,6 +17,9 @@ import {
   getPendingGithubIntent,
   setPendingGithubIntent,
   clearPendingGithubIntent,
+  getPendingDriveIntent,
+  setPendingDriveIntent,
+  clearPendingDriveIntent,
 } from "./lib/session.js";
 import {
   hasActiveCalendarConnection,
@@ -31,6 +34,7 @@ import {
   startGoogleDocsConnect,
 } from "./lib/docsConnect.js";
 import {
+  hasActiveDriveConnection,
   startGoogleDriveConnect,
 } from "./lib/driveConnect.js";
 import {
@@ -45,11 +49,13 @@ import {
   getChatReplyWithTasks,
   getChatReplyWithDocs,
   getChatReplyWithGithub,
+  getChatReplyWithDrive,
   isUsableReply,
   looksCalendarRelated,
   looksTasksRelated,
   looksDocsRelated,
   looksGithubRelated,
+  looksDriveRelated,
   splitIntoBubbles,
 } from "./llm.js";
 import {
@@ -364,6 +370,10 @@ async function fulfillRoutedDecision(
   }
 
   if (decision.type === "github_needs_connect") {
+    return decision;
+  }
+
+  if (decision.type === "gdrive_needs_connect") {
     return decision;
   }
 
@@ -832,9 +842,13 @@ async function resumePendingDocsAfterConnect(
     if (
       reply &&
       typeof reply === "object" &&
-      reply.type === "docs_needs_connect"
+      (reply.type === "docs_needs_connect" ||
+        reply.type === "drive_needs_connect")
     ) {
-      reply = "still can't reach your google docs — try the connect link again?";
+      reply =
+        reply.type === "drive_needs_connect"
+          ? "still need drive access for that delete — try the connect link again?"
+          : "still can't reach your google docs — try the connect link again?";
     }
   } catch (err) {
     console.error("Pending docs resume failed:", err.message);
@@ -1059,6 +1073,151 @@ async function handleGithubNeedsConnect(
   });
 
   return "your github isn't linked yet — tap Connect below and i'll finish what you asked right after";
+}
+
+function looksLikeGdriveConnectAck(text) {
+  return looksLikeCalendarConnectAck(text);
+}
+
+async function sendGdriveConnectLink(ctx, link) {
+  await ctx.reply(
+    "your google drive isn't linked yet — tap Connect below and i'll finish what you asked right after",
+    {
+      reply_markup: {
+        inline_keyboard: [[{ text: "Connect Google Drive", url: link }]],
+      },
+      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
+    },
+  );
+}
+
+async function resumePendingGdriveAfterConnect(
+  ctx,
+  started,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  try {
+    await started.waitForConnection(180000);
+  } catch (err) {
+    console.error("Gdrive OAuth wait ended:", err.message);
+    return;
+  }
+
+  const pending = getPendingDriveIntent(composioUserId);
+  if (!pending) return;
+
+  clearPendingDriveIntent(composioUserId);
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  let reply;
+  try {
+    reply = await getChatReplyWithDrive(
+      pending,
+      previousHistory,
+      memories,
+      conversationSummary,
+      userName,
+      chatId,
+      composioUserId,
+    );
+    if (
+      reply &&
+      typeof reply === "object" &&
+      reply.type === "gdrive_needs_connect"
+    ) {
+      reply = "still can't reach your drive — try the connect link again?";
+    }
+  } catch (err) {
+    console.error("Pending drive resume failed:", err.message);
+    reply = "linked — but something glitched with that drive ask. say it again?";
+  }
+
+  if (!isUsableReply(reply)) {
+    reply = "you're linked — want to say that drive thing again?";
+  }
+
+  try {
+    await saveMessage(chatId, "assistant", reply);
+  } catch (err) {
+    console.error("Supabase save failed:", err.message);
+  }
+
+  await sendBubbles(ctx, reply, userName);
+}
+
+async function handleGdriveNeedsConnect(
+  ctx,
+  pendingMessage,
+  {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  },
+) {
+  setPendingDriveIntent(composioUserId, pendingMessage);
+
+  let started = null;
+  try {
+    started = await startGoogleDriveConnect(composioUserId);
+  } catch (err) {
+    console.error("Gdrive connect link failed:", err.message);
+  }
+
+  if (!started?.link) {
+    if (started?.alreadyConnected) {
+      clearPendingDriveIntent(composioUserId);
+      try {
+        const reply = await getChatReplyWithDrive(
+          pendingMessage,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (typeof reply === "string" && isUsableReply(reply)) {
+          await sendBubbles(ctx, reply, userName);
+          return reply;
+        }
+      } catch (err) {
+        console.error("Drive after already-connected failed:", err.message);
+      }
+    }
+    const fallback =
+      "couldn't start the drive connection — try again in a bit";
+    await sendBubbles(ctx, fallback, userName);
+    return fallback;
+  }
+
+  await sendGdriveConnectLink(ctx, started.link);
+
+  void resumePendingGdriveAfterConnect(ctx, started, {
+    chatId,
+    composioUserId,
+    previousHistory,
+    memories,
+    conversationSummary,
+    userName,
+  });
+
+  return "your google drive isn't linked yet — tap Connect below and i'll finish what you asked right after";
 }
 
 async function sendDriveConnectLink(ctx, link) {
@@ -1415,6 +1574,57 @@ async function handleUserMessage(ctx, userMessage) {
     }
   }
 
+  // If they linked Google Drive and still have a pending ask, finish that.
+  const pendingGdrive = composioUserId
+    ? getPendingDriveIntent(composioUserId)
+    : null;
+  if (!reply && pendingGdrive) {
+    let connected = false;
+    try {
+      connected = await hasActiveDriveConnection(composioUserId);
+    } catch (err) {
+      console.error("Drive connection check failed:", err.message);
+    }
+
+    if (connected) {
+      clearPendingDriveIntent(composioUserId);
+      const intent =
+        looksDriveRelated(userMessage) &&
+        !looksLikeGdriveConnectAck(userMessage)
+          ? userMessage
+          : pendingGdrive;
+
+      try {
+        reply = await getChatReplyWithDrive(
+          intent,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+          chatId,
+          composioUserId,
+        );
+        if (
+          reply &&
+          typeof reply === "object" &&
+          reply.type === "gdrive_needs_connect"
+        ) {
+          reply = await handleGdriveNeedsConnect(ctx, intent, {
+            chatId,
+            composioUserId,
+            previousHistory,
+            memories,
+            conversationSummary,
+            userName,
+          });
+        }
+      } catch (err) {
+        console.error("Pending drive fulfill failed:", err.message);
+        reply = null;
+      }
+    }
+  }
+
   // If they linked Google Calendar and still have a pending ask (e.g. "add
   // dentist"), finish that instead of making them type it again.
   const pendingCalendar = composioUserId
@@ -1552,6 +1762,19 @@ async function handleUserMessage(ctx, userMessage) {
       );
     } else if (decision.type === "github_needs_connect") {
       reply = await handleGithubNeedsConnect(
+        ctx,
+        decision.pendingMessage || userMessage,
+        {
+          chatId,
+          composioUserId,
+          previousHistory,
+          memories,
+          conversationSummary,
+          userName,
+        },
+      );
+    } else if (decision.type === "gdrive_needs_connect") {
+      reply = await handleGdriveNeedsConnect(
         ctx,
         decision.pendingMessage || userMessage,
         {
@@ -1770,6 +1993,25 @@ registerCommands(
     const memories = await fetchMemories(chatId, "github", userName);
 
     await resumePendingGithubAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      previousHistory: recentMessages,
+      memories,
+      conversationSummary,
+      userName,
+    });
+  },
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
+
+    const { recentMessages, summary: conversationSummary } =
+      await loadConversationContext(chatId);
+    const userName = await getUserName(chatId);
+    const memories = await fetchMemories(chatId, "drive", userName);
+
+    await resumePendingGdriveAfterConnect(ctx, started, {
       chatId,
       composioUserId,
       previousHistory: recentMessages,

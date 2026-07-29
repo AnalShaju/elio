@@ -2,10 +2,11 @@ import { startGoogleCalendarConnect } from "./lib/calendarConnect.js";
 import { startGoogleTasksConnect } from "./lib/tasksConnect.js";
 import { startGoogleDocsConnect } from "./lib/docsConnect.js";
 import { startGithubConnect } from "./lib/githubConnect.js";
+import { startGoogleDriveConnect } from "./lib/driveConnect.js";
 
 const HELP_REPLY =
-  "i can chat, pull live info (weather/news/prices), remember useful stuff, and once linked — google calendar, tasks, docs, and github.\n\n" +
-  "try: add dentist friday 5pm · create a doc about ai in farming · list my github repos · weather in bangalore\n\n" +
+  "i can chat, pull live info (weather/news/prices), remember useful stuff, and once linked — google calendar, tasks, docs, drive, and github.\n\n" +
+  "try: add dentist friday 5pm · create a doc about ai in farming · find my resume in drive · list my github repos · weather in bangalore\n\n" +
   "if something isn't linked yet i'll drop a connect button under the chat. /about if you want who i am.";
 
 const ABOUT_REPLY =
@@ -20,6 +21,7 @@ export async function registerBotMenu(bot) {
     { command: "connect_tasks", description: "Connect your Google Tasks" },
     { command: "connect_docs", description: "Connect your Google Docs" },
     { command: "connect_github", description: "Connect your GitHub" },
+    { command: "connect_drive", description: "Connect your Google Drive" },
   ]);
 }
 
@@ -31,6 +33,7 @@ export function registerCommands(
   onTasksConnect,
   onDocsConnect,
   onGithubConnect,
+  onGdriveConnect,
 ) {
   bot.command("help", async (ctx) => {
     try {
@@ -261,6 +264,60 @@ export function registerCommands(
       try {
         await ctx.reply(
           "couldn't start the github connection, try again in a bit",
+        );
+      } catch {
+        // give up
+      }
+    }
+  });
+
+  bot.command("connect_drive", async (ctx) => {
+    try {
+      const userId = String(ctx.from.id);
+      const started = await startGoogleDriveConnect(userId);
+      if (started?.alreadyConnected) {
+        await ctx.reply(
+          "you're already linked to google drive — just tell me what to do",
+        );
+        if (typeof onGdriveConnect === "function") {
+          void onGdriveConnect(ctx, started);
+        }
+        return;
+      }
+
+      if (!started?.link) {
+        console.error("connect_drive: could not start OAuth link");
+        await ctx.reply(
+          "couldn't start the drive connection, try again in a bit",
+        );
+        return;
+      }
+
+      await ctx.reply(
+        "tap Connect below to link your google drive — once you're done, i'll finish what you asked",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "Connect Google Drive", url: started.link }],
+            ],
+          },
+          disable_web_page_preview: true,
+          link_preview_options: { is_disabled: true },
+        },
+      );
+
+      if (typeof onGdriveConnect === "function") {
+        void onGdriveConnect(ctx, started);
+      }
+    } catch (err) {
+      console.error(
+        "connect_drive failed:",
+        err.message,
+        err.cause?.message || "",
+      );
+      try {
+        await ctx.reply(
+          "couldn't start the drive connection, try again in a bit",
         );
       } catch {
         // give up
