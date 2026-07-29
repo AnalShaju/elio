@@ -1422,7 +1422,7 @@ async function handleUserMessage(ctx, userMessage) {
     if (connected) {
       clearPendingTasksIntent(composioUserId);
       const intent =
-        looksTasksRelated(userMessage) &&
+        looksTasksRelated(userMessage, previousHistory) &&
         !looksLikeTasksConnectAck(userMessage)
           ? userMessage
           : pendingTasks;
@@ -1473,7 +1473,7 @@ async function handleUserMessage(ctx, userMessage) {
     if (connected) {
       clearPendingDocsIntent(composioUserId);
       const intent =
-        looksDocsRelated(userMessage) &&
+        looksDocsRelated(userMessage, previousHistory) &&
         !looksLikeDocsConnectAck(userMessage)
           ? userMessage
           : pendingDocs;
@@ -1538,7 +1538,7 @@ async function handleUserMessage(ctx, userMessage) {
     if (connected) {
       clearPendingGithubIntent(composioUserId);
       const intent =
-        looksGithubRelated(userMessage) &&
+        looksGithubRelated(userMessage, previousHistory) &&
         !looksLikeGithubConnectAck(userMessage)
           ? userMessage
           : pendingGithub;
@@ -1589,7 +1589,7 @@ async function handleUserMessage(ctx, userMessage) {
     if (connected) {
       clearPendingDriveIntent(composioUserId);
       const intent =
-        looksDriveRelated(userMessage) &&
+        looksDriveRelated(userMessage, previousHistory) &&
         !looksLikeGdriveConnectAck(userMessage)
           ? userMessage
           : pendingGdrive;
@@ -1641,7 +1641,7 @@ async function handleUserMessage(ctx, userMessage) {
     if (connected) {
       clearPendingCalendarIntent(composioUserId);
       const intent =
-        looksCalendarRelated(userMessage) &&
+        looksCalendarRelated(userMessage, previousHistory) &&
         !looksLikeCalendarConnectAck(userMessage)
           ? userMessage
           : pendingCalendar;

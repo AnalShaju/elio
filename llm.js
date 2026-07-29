@@ -609,10 +609,45 @@ const CALENDAR_HINTS = [
   /\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b.{0,40}\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun|tomorrow|today)\b/i,
 ];
 
-function looksCalendarRelated(text) {
+function historyLooksLikeDomain(history, patterns) {
+  const recent = (Array.isArray(history) ? history : []).slice(-8);
+  for (const msg of recent) {
+    const c = String(msg?.content || "");
+    if (!c.trim()) continue;
+    if (patterns.some((p) => p.test(c))) return true;
+  }
+  return false;
+}
+
+function looksCalendarFollowUp(text, history = []) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  // "yes at 5am", "5.am at the factory", "move it to 5", bare time/location replies
+  const followUpShape =
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b(?:move|change|update|reschedul|shift|delete|remove|cancel)\b/i.test(
+      t,
+    ) ||
+    /\bat\s+\d{1,2}/i.test(t) ||
+    /\b\d{1,2}\s*[.:]?\s*(am|pm)\b/i.test(t) ||
+    /\blocation\b/i.test(t) ||
+    /\b(?:make it|put it|set it)\b/i.test(t);
+  if (!followUpShape) return false;
+  return historyLooksLikeDomain(history, [
+    /\bcalend[ae]r\b/i,
+    /\balready on your calendar\b/i,
+    /\b(?:added|moved|scheduled|booked)\b/i,
+    /\b(?:event|meeting|appointment)\b/i,
+    /\b(?:am|pm)\b/i,
+    /\baug\b|\bjan\b|\bfeb\b|\bmar\b|\bapr\b|\bjun\b|\bjul\b|\bsep\b|\boct\b|\bnov\b|\bdec\b/i,
+  ]);
+}
+
+function looksCalendarRelated(text, history = []) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
-  return CALENDAR_HINTS.some((pattern) => pattern.test(trimmed));
+  if (CALENDAR_HINTS.some((pattern) => pattern.test(trimmed))) return true;
+  return looksCalendarFollowUp(trimmed, history);
 }
 
 export { looksCalendarRelated };
@@ -620,7 +655,9 @@ export { looksCalendarRelated };
 function wantsCalendarTool(text) {
   const t = String(text || "");
   return (
-    /\b(add|create|put|book|cancel|move|delete|remove|reschedul)\b/i.test(t) ||
+    /\b(add|create|put|book|cancel|move|delete|remove|reschedul|change|update|shift)\b/i.test(
+      t,
+    ) ||
     /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:calen|agenda|schedule)/i.test(
       t,
     ) ||
@@ -629,7 +666,30 @@ function wantsCalendarTool(text) {
     ) ||
     /\b(?:what'?s on|whats on)\b/i.test(t) ||
     /\bfree\s+(?:slot|slots|time)\b/i.test(t) ||
-    /\bam i (?:free|busy)\b/i.test(t)
+    /\bam i (?:free|busy)\b/i.test(t) ||
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b\d{1,2}\s*[.:]?\s*(am|pm)\b/i.test(t) ||
+    /\bat\s+\d{1,2}/i.test(t) ||
+    /\blocation\b/i.test(t)
+  );
+}
+
+function wantsCalendarMutation(text) {
+  const t = String(text || "");
+  return (
+    /\b(add|create|put|book|cancel|move|delete|remove|reschedul|change|update|shift)\b/i.test(
+      t,
+    ) ||
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b\d{1,2}\s*[.:]?\s*(am|pm)\b/i.test(t) ||
+    /\bat\s+\d{1,2}/i.test(t) ||
+    /\blocation\b/i.test(t)
+  );
+}
+
+function looksLikeCalendarMutationClaim(text) {
+  return /\b(moved|updated|deleted|removed|cancelled|canceled|rescheduled|changed|added|scheduled|booked)\b/i.test(
+    String(text || ""),
   );
 }
 
@@ -685,6 +745,19 @@ function normalizeCalendarToolArguments(slug, args, timezone) {
     out.calendar_id = "primary";
   }
 
+  // UPDATE/DELETE need event_id — accept common aliases from the model.
+  if (/UPDATE_EVENT|DELETE_EVENT|PATCH_EVENT/i.test(String(slug || ""))) {
+    if (!out.event_id) {
+      out.event_id =
+        out.eventId ||
+        out.id ||
+        out.event_Id ||
+        out.event?.id ||
+        null;
+    }
+    delete out.eventId;
+  }
+
   if (
     /CREATE_EVENT|UPDATE_EVENT|PATCH_EVENT|QUICK_ADD/i.test(String(slug || ""))
   ) {
@@ -693,7 +766,7 @@ function normalizeCalendarToolArguments(slug, args, timezone) {
     if (out.create_meeting_room === undefined) out.create_meeting_room = false;
 
     if (
-      /CREATE_EVENT/i.test(String(slug || "")) &&
+      /CREATE_EVENT|UPDATE_EVENT/i.test(String(slug || "")) &&
       out.start_datetime &&
       !out.end_datetime &&
       out.event_duration_hour == null &&
@@ -761,6 +834,8 @@ async function runCalendarTool(userId, toolCall, timezone = null) {
     "args=",
     JSON.stringify({
       summary: args.summary,
+      event_id: args.event_id,
+      location: args.location,
       start_datetime: args.start_datetime,
       end_datetime: args.end_datetime,
       timezone: args.timezone,
@@ -769,6 +844,16 @@ async function runCalendarTool(userId, toolCall, timezone = null) {
       event_duration_minutes: args.event_duration_minutes,
     }),
   );
+
+  if (/UPDATE_EVENT|DELETE_EVENT/i.test(slug) && !args.event_id) {
+    throw new Error("calendar update/delete requires event_id — find the event first");
+  }
+
+  if (/UPDATE_EVENT/i.test(slug) && !args.start_datetime) {
+    throw new Error(
+      "calendar update requires start_datetime — pass the new or existing start time",
+    );
+  }
 
   const result = await composio.tools.execute(slug, executeBody);
 
@@ -786,7 +871,9 @@ async function runCalendarTool(userId, toolCall, timezone = null) {
       data.event_id ||
       data.eventId ||
       data.response_data?.id ||
-      data.response?.id;
+      data.response?.id ||
+      args.event_id ||
+      null;
     const htmlLink =
       data.htmlLink ||
       data.html_link ||
@@ -799,6 +886,11 @@ async function runCalendarTool(userId, toolCall, timezone = null) {
       );
       throw new Error("calendar tool returned no event confirmation");
     }
+  }
+
+  // DELETE often returns empty body — treat execute success as ok.
+  if (/DELETE_EVENT/i.test(slug)) {
+    return { ...(data && typeof data === "object" ? data : {}), deleted: true };
   }
 
   return data;
@@ -845,11 +937,12 @@ export async function getChatReplyWithCalendar(
 - Do NOT say you can't add to their calendar. Do NOT say you can't see their events. Do NOT tell them to open the calendar app instead. Do NOT offer reminders as a substitute — reminders do not exist.
 - If the user also asks to be reminded / set a task, ONLY handle the calendar event here. Confirm the event only — do not invent a reminder confirmation.
 - To answer "what's on my calendar" / "what are in my calendar", call GOOGLECALENDAR_EVENTS_LIST or GOOGLECALENDAR_FIND_EVENT and summarize the real results.
-- Work out "tomorrow", "next friday", "8pm" from the current date and time above.
+- To move/change/update/delete an existing event: FIND_EVENT (or EVENTS_LIST) first to get the real event_id, then UPDATE_EVENT or DELETE_EVENT with that event_id. Never invent an event_id. UPDATE_EVENT requires event_id + start_datetime (use the new time, or the existing start if only location/title changes).
+- Work out "tomorrow", "next friday", "8pm", "5.am" from the current date and time above.
 - For CREATE/UPDATE always send: timezone="${timezone}", calendar_id="primary", create_meeting_room=false, and start_datetime as naive local ISO like 2026-07-27T17:00:00 (no Z, no offset). If duration is missing, use event_duration_hour=1.
 - If a detail you truly need is missing, ask for it in one short line instead of guessing.
 - Never mention tools, functions, APIs, or JSON. Talk about the calendar the way a friend would.
-- Only confirm after a tool result shows a real event id/link. Never claim it worked if the tool failed. One short confirmation — do not repeat it in a second bubble.`;
+- Only confirm after a tool result shows a real event id/link (or clear delete success). Never claim it worked if the tool failed. One short confirmation — do not repeat it in a second bubble.`;
 
   const messages = [
     { role: "system", content: systemContent },
@@ -858,6 +951,7 @@ export async function getChatReplyWithCalendar(
   ];
 
   let sawToolCall = false;
+  const needsMutation = wantsCalendarMutation(userMessage);
 
   for (let round = 0; round < CALENDAR_MAX_ROUNDS; round++) {
     // The last round is text-only so the model always gets a chance to phrase a
@@ -886,6 +980,15 @@ export async function getChatReplyWithCalendar(
         !looksTruncatedOutput(reply, response.finishReason)
       ) {
         if (!sawToolCall && looksLikeCalendarCapabilityRefusal(reply)) {
+          return CALENDAR_TROUBLE_REPLY;
+        }
+        // Block hallucinated "moved/updated/deleted" when no tool ran.
+        if (
+          !sawToolCall &&
+          needsMutation &&
+          looksLikeCalendarMutationClaim(reply)
+        ) {
+          if (!lastRound) continue;
           return CALENDAR_TROUBLE_REPLY;
         }
         return reply;
@@ -991,7 +1094,7 @@ const TASK_HINTS = [
   /\b(?:show|list|check|see)\b.{0,30}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list|checklist)\b/i,
 ];
 
-function looksTasksRelated(text) {
+function looksTasksRelated(text, history = []) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
   // Pure calendar phrases stay on the calendar path — unless they also ask
@@ -1039,11 +1142,29 @@ function looksTasksRelated(text) {
     /\b(?:add|put|write|append)\b.+\b(?:to|on|in)\s+(?:my\s+)?docs?\b/i.test(
       trimmed,
     ) &&
-    !/\b(task|todo|to-?do|checklist)\b/i.test(trimmed)
+    !/\b(task|todo|to-?do|checklist|remind)\b/i.test(trimmed)
   ) {
     return false;
   }
-  return TASK_HINTS.some((pattern) => pattern.test(trimmed));
+  if (TASK_HINTS.some((pattern) => pattern.test(trimmed))) return true;
+  return looksTasksFollowUp(trimmed, history);
+}
+
+function looksTasksFollowUp(text, history = []) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  const followUpShape =
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b(?:mark|complete|finish|delete|remove|update|change)\b/i.test(t) ||
+    /\b(?:done|finished)\b/i.test(t);
+  if (!followUpShape) return false;
+  return historyLooksLikeDomain(history, [
+    /\btasks?\b/i,
+    /\btodos?\b/i,
+    /\bto-?dos?\b/i,
+    /\bremind\b/i,
+    /\badded .+ to your tasks\b/i,
+  ]);
 }
 
 export { looksTasksRelated };
@@ -1475,7 +1596,7 @@ function looksDocsDeleteRelated(text) {
   );
 }
 
-function looksDocsRelated(text) {
+function looksDocsRelated(text, history = []) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
 
@@ -1507,7 +1628,24 @@ function looksDocsRelated(text) {
     return false;
   }
 
-  return DOCS_HINTS.some((pattern) => pattern.test(trimmed));
+  if (DOCS_HINTS.some((pattern) => pattern.test(trimmed))) return true;
+  return looksDocsFollowUp(trimmed, history);
+}
+
+function looksDocsFollowUp(text, history = []) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  const followUpShape =
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b(?:delete|remove|trash|update|edit|append|add)\b/i.test(t) ||
+    /\b(?:that|the|this)\s+docs?\b/i.test(t);
+  if (!followUpShape) return false;
+  return historyLooksLikeDomain(history, [
+    /\b(?:google\s*)?docs?\b/i,
+    /\bdocuments?\b/i,
+    /\bcreated .+ in your google docs\b/i,
+    /\bsaved —\b/i,
+  ]);
 }
 
 export { looksDocsRelated };
@@ -1862,6 +2000,18 @@ export async function getChatReplyWithDocs(
         if (!sawToolCall && looksLikeDocsCapabilityRefusal(reply)) {
           return DOCS_TROUBLE_REPLY;
         }
+        if (
+          !sawToolCall &&
+          /\b(delete|remove|trash|update|edit|create|wrote|saved|appended)\b/i.test(
+            userMessage,
+          ) &&
+          /\b(deleted|removed|trashed|updated|created|saved|appended|wrote)\b/i.test(
+            reply,
+          )
+        ) {
+          if (!lastRound) continue;
+          return DOCS_TROUBLE_REPLY;
+        }
         return reply;
       }
       break;
@@ -1978,7 +2128,7 @@ const GITHUB_HINTS = [
   /\bwhat(?:'?s| are)\b.{0,30}\b(?:my\s+)?(?:github\s+)?(?:repos?|issues?|prs?)\b/i,
 ];
 
-function looksGithubRelated(text) {
+function looksGithubRelated(text, history = []) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
 
@@ -2021,7 +2171,25 @@ function looksGithubRelated(text) {
     return false;
   }
 
-  return GITHUB_HINTS.some((pattern) => pattern.test(trimmed));
+  if (GITHUB_HINTS.some((pattern) => pattern.test(trimmed))) return true;
+  return looksGithubFollowUp(trimmed, history);
+}
+
+function looksGithubFollowUp(text, history = []) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  const followUpShape =
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b(?:close|comment|delete|update)\b/i.test(t) ||
+    /\b(?:that|the|this)\s+(?:issue|pr|pull)\b/i.test(t);
+  if (!followUpShape) return false;
+  return historyLooksLikeDomain(history, [
+    /\bgithub\b/i,
+    /\brepos?(?:itory|itories)?\b/i,
+    /\bissue\b/i,
+    /\bpull\s*request\b/i,
+    /\bopened issue\b/i,
+  ]);
 }
 
 export { looksGithubRelated };
@@ -2360,6 +2528,14 @@ export async function getChatReplyWithGithub(
         if (!sawToolCall && looksLikeGithubCapabilityRefusal(reply)) {
           return GITHUB_TROUBLE_REPLY;
         }
+        if (
+          !sawToolCall &&
+          /\b(create|open|close|comment|delete)\b/i.test(userMessage) &&
+          /\b(created|opened|closed|commented|deleted)\b/i.test(reply)
+        ) {
+          if (!lastRound) continue;
+          return GITHUB_TROUBLE_REPLY;
+        }
         return reply;
       }
       break;
@@ -2475,7 +2651,7 @@ const DRIVE_HINTS = [
   /\blink (?:to|for)\b.{0,30}\b(?:file|folder)\b.{0,30}\bdrive\b/i,
 ];
 
-function looksDriveRelated(text) {
+function looksDriveRelated(text, history = []) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return false;
 
@@ -2505,7 +2681,25 @@ function looksDriveRelated(text) {
     return false;
   }
 
-  return DRIVE_HINTS.some((pattern) => pattern.test(trimmed));
+  if (DRIVE_HINTS.some((pattern) => pattern.test(trimmed))) return true;
+  return looksDriveFollowUp(trimmed, history);
+}
+
+function looksDriveFollowUp(text, history = []) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  const followUpShape =
+    /^(yes|yeah|yep|yup|ok|okay|sure)\b/i.test(t) ||
+    /\b(?:move|copy|share|trash|delete|remove|restore|rename)\b/i.test(t) ||
+    /\b(?:that|the|this)\s+(?:file|folder)\b/i.test(t);
+  if (!followUpShape) return false;
+  return historyLooksLikeDomain(history, [
+    /\b(?:google\s*)?drive\b/i,
+    /\bfolder\b/i,
+    /\bfile\b/i,
+    /\bcreated the .+ folder\b/i,
+    /\bsaved .+ to your drive\b/i,
+  ]);
 }
 
 export { looksDriveRelated };
@@ -2874,6 +3068,18 @@ export async function getChatReplyWithDrive(
         if (!sawToolCall && looksLikeDriveCapabilityRefusal(reply)) {
           return DRIVE_TROUBLE_REPLY;
         }
+        if (
+          !sawToolCall &&
+          /\b(create|make|move|copy|share|trash|delete|remove|restore)\b/i.test(
+            userMessage,
+          ) &&
+          /\b(created|moved|copied|shared|trashed|deleted|removed|restored|saved)\b/i.test(
+            reply,
+          )
+        ) {
+          if (!lastRound) continue;
+          return DRIVE_TROUBLE_REPLY;
+        }
         return reply;
       }
       break;
@@ -3014,7 +3220,10 @@ export async function decideMessage(
 ) {
   // Calendar + Tasks in one ask (e.g. "dentist friday 5pm, remind me the day before").
   // Run calendar first, then tasks, and return one combined confirmation.
-  if (looksCalendarRelated(userMessage) && looksTasksRelated(userMessage)) {
+  if (
+    looksCalendarRelated(userMessage, history) &&
+    looksTasksRelated(userMessage, history)
+  ) {
     if (!composio) {
       console.error("Calendar+Tasks request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
@@ -3072,7 +3281,7 @@ export async function decideMessage(
 
   // Tasks / Docs / Calendar skip JSON routing so tool calls work.
   // Priority: Tasks → Docs → GitHub → Drive → Calendar.
-  if (looksTasksRelated(userMessage)) {
+  if (looksTasksRelated(userMessage, history)) {
     if (!composio) {
       console.error("Tasks request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: TASKS_TROUBLE_REPLY };
@@ -3105,7 +3314,7 @@ export async function decideMessage(
     }
   }
 
-  if (looksDocsRelated(userMessage)) {
+  if (looksDocsRelated(userMessage, history)) {
     if (!composio) {
       console.error("Docs request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: DOCS_TROUBLE_REPLY };
@@ -3139,7 +3348,7 @@ export async function decideMessage(
     }
   }
 
-  if (looksGithubRelated(userMessage)) {
+  if (looksGithubRelated(userMessage, history)) {
     if (!composio) {
       console.error("Github request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: GITHUB_TROUBLE_REPLY };
@@ -3172,7 +3381,7 @@ export async function decideMessage(
     }
   }
 
-  if (looksDriveRelated(userMessage)) {
+  if (looksDriveRelated(userMessage, history)) {
     if (!composio) {
       console.error("Drive request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: DRIVE_TROUBLE_REPLY };
@@ -3205,7 +3414,7 @@ export async function decideMessage(
     }
   }
 
-  if (looksCalendarRelated(userMessage)) {
+  if (looksCalendarRelated(userMessage, history)) {
     if (!composio) {
       console.error("Calendar request skipped: COMPOSIO_API_KEY is missing");
       return { type: "chat", reply: CALENDAR_TROUBLE_REPLY };
