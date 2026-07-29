@@ -918,11 +918,29 @@ function looksTasksRelated(text) {
   ) {
     return false;
   }
-  // Don't treat google docs / document asks as tasks.
-  if (
-    /\b(google\s*docs?|documents?)\b/i.test(trimmed) &&
-    !/\b(task|todo|to-?do|to do|checklist)\b/i.test(trimmed)
-  ) {
+  // Docs create/edit with "tasks" only as the topic ("create a doc about my tasks")
+  // must stay on Docs — unless they also clearly ask to add/manage a task.
+  const looksLikeDocsAction =
+    /\b(google\s*docs?|documents?)\b/i.test(trimmed) ||
+    /\b(?:create|make|write|start|update|edit|delete|remove|trash|find|search|open|read)\b.{0,40}\bdocs?\b/i.test(
+      trimmed,
+    );
+  const looksLikeTasksAction =
+    // Require task/todo as the direct object: "add a task", "create todo"
+    // — not "create a doc about my tasks".
+    /\b(?:add|create|make|new)\s+(?:a\s+|an\s+|new\s+|google\s+)*(?:tasks?|todos?|to-?dos?)\b/i.test(
+      trimmed,
+    ) ||
+    /\b(?:add|put|create)\b.+\b(?:to|on)\s+(?:my\s+)?(?:tasks?|todos?|to-?dos?|checklist)\b/i.test(
+      trimmed,
+    ) ||
+    /\b(?:mark|complete|finish|delete|remove|list|show|check|see)\b.{0,40}\b(?:tasks?|todos?|to-?dos?|checklist)\b/i.test(
+      trimmed,
+    ) ||
+    /\bwhat(?:'?s| is| are).{0,40}\b(?:on|in|for)\b.{0,20}\b(?:my\s+)?(?:tasks?|todos?|to-?dos?|list|checklist)\b/i.test(
+      trimmed,
+    );
+  if (looksLikeDocsAction && !looksLikeTasksAction) {
     return false;
   }
   // "add this to my doc" should not hit the flexible tasks pattern.
@@ -1387,7 +1405,12 @@ function looksDocsRelated(text) {
   }
   if (
     /\b(task|todo|to-?do|checklist)\b/i.test(trimmed) &&
-    !/\b(google\s*docs?|documents?)\b/i.test(trimmed)
+    !/\b(google\s*docs?|documents?)\b/i.test(trimmed) &&
+    // "create a doc … and add a task" is still docs-related (task word alone
+    // must not wipe the docs intent).
+    !/\b(?:create|make|write|start|update|edit|delete|remove|trash|find|search|open|read)\b.{0,40}\bdocs?\b/i.test(
+      trimmed,
+    )
   ) {
     return false;
   }
@@ -2603,7 +2626,6 @@ async function runDriveTool(userId, toolCall) {
       email_address: args.email_address,
     }),
   );
-
   const result = await composio.tools.execute(slug, executeBody);
   if (result?.successful === false) {
     throw new Error(String(result?.error || "drive tool failed"));
@@ -3337,7 +3359,9 @@ function chatReplyFromParsed(parsed) {
 
 export function isUsableReply(reply) {
   if (reply == null) return false;
-  const t = String(reply).trim();
+  // Connect/decision objects must not stringify to "[object Object]" and pass as usable.
+  if (typeof reply !== "string") return false;
+  const t = reply.trim();
   if (!t) return false;
   if (/^(null|\[null\]|undefined)$/i.test(t)) return false;
 

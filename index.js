@@ -1842,6 +1842,15 @@ async function handleUserMessage(ctx, userMessage) {
     }
   }
 
+  // Last-resort guard: never Telegram "[object Object]".
+  if (typeof reply !== "string") {
+    console.error(
+      "Non-string reply leaked before send:",
+      reply?.type || typeof reply,
+    );
+    reply = "hey — something glitched on my end. try again?";
+  }
+
   try {
     await saveMessage(chatId, "assistant", reply);
   } catch (err) {
