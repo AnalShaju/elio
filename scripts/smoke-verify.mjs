@@ -65,6 +65,7 @@ const EXPECTED = {
     "GOOGLEDRIVE_CREATE_PERMISSION",
   ],
   search: ["web_search"],
+  account: ["get_connected_account_info"],
 };
 
 async function main() {
@@ -96,6 +97,7 @@ async function main() {
     ...EXPECTED.github,
     ...EXPECTED.drive,
     ...EXPECTED.search,
+    ...EXPECTED.account,
   ];
   const uniqueExpected = [...new Set(allExpected)];
   const missing = uniqueExpected.filter((n) => !names.has(n));
