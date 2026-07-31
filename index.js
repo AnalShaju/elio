@@ -18,9 +18,9 @@ import {
 } from "./lib/conversationManager.js";
 import {
   downloadTelegramFile,
-  getWhisperLanguage,
   getWhisperModel,
   isVoiceTranscriptionConfigured,
+  resolveWhisperLanguage,
   transcribeAudioBuffer,
 } from "./lib/voiceTranscribe.js";
 import { ensureUser, getUserName } from "./supabase.js";
@@ -220,18 +220,23 @@ bot.on(["voice", "audio"], async (ctx) => {
       ? "audio/ogg"
       : audio?.mime_type || "audio/mpeg";
 
+    // Per-user language from Telegram app settings (en/hi/ml/es/…); else auto.
+    const whisperLang = resolveWhisperLanguage({
+      telegramLanguageCode: ctx.from?.language_code,
+    });
+
     const transcript = await transcribeAudioBuffer(buffer, {
       filename,
       mimeType,
-      // Default English — prevents short EN clips being misread as KO/ZH/etc.
-      language: getWhisperLanguage(),
+      language: whisperLang,
     });
 
     console.log(
       "Voice transcribed:",
       JSON.stringify({
         model: getWhisperModel(),
-        language: getWhisperLanguage() || "auto",
+        language: whisperLang || "auto",
+        telegramLanguage: ctx.from?.language_code || null,
         chars: transcript.length,
         preview: transcript.slice(0, 80),
       }),
@@ -240,7 +245,8 @@ bot.on(["voice", "audio"], async (ctx) => {
     track("voice_transcribed", chatId, {
       chars: transcript.length,
       kind: voice ? "voice" : "audio",
-      language: getWhisperLanguage() || "auto",
+      language: whisperLang || "auto",
+      telegramLanguage: ctx.from?.language_code || null,
       model: getWhisperModel(),
     });
 
