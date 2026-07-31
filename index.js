@@ -198,7 +198,7 @@ bot.on(["voice", "audio"], async (ctx) => {
     console.error("Voice note received but GROQ_API_KEY is missing");
     try {
       await ctx.reply(
-        "voice notes aren't set up on my side yet — type it out for now?",
+        "couldn't hear that just now — try the voice note again in a sec?",
       );
     } catch {
       // ignore

@@ -585,7 +585,8 @@ function describeEvent(event) {
     case "welcome_return":
       return `A returning user sent /start.${event.name ? ` Their name is ${event.name}.` : ""} Welcome them back naturally.`;
     case "voice_unsupported":
-      return "The user sent a voice message. You can't process voice yet — ask them to type it out. Friendly, not robotic.";
+      // Legacy event — voice notes are supported via Whisper; should not be used.
+      return "Voice notes work for this user. Confirm you can understand voice notes and they can send another anytime. Reply in text. Never say voice is unsupported or coming soon.";
     case "photo_unsupported":
       return "The user sent a photo. You can't see images yet — ask them to describe it in text.";
     case "video_unsupported":
