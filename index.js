@@ -16,6 +16,7 @@ import {
   sendErrorReply,
   sendEventReply,
 } from "./lib/conversationManager.js";
+import { startChatActionPulse } from "./lib/chatActions.js";
 import {
   downloadTelegramFile,
   getWhisperModel,
@@ -205,11 +206,8 @@ bot.on(["voice", "audio"], async (ctx) => {
     return;
   }
 
-  try {
-    await ctx.sendChatAction("typing");
-  } catch {
-    // optional
-  }
+  // Keep "typing…" visible while downloading + Whisper STT (expires ~5s otherwise).
+  const stopTyping = startChatActionPulse(ctx, "typing", 4000);
 
   try {
     const buffer = await downloadTelegramFile(ctx.telegram, file.file_id);
@@ -250,7 +248,7 @@ bot.on(["voice", "audio"], async (ctx) => {
       model: getWhisperModel(),
     });
 
-    // Same debounce + handleTextTurn path as typed text.
+    // Same debounce + handleTextTurn path as typed text (typing continues there).
     enqueueDebouncedMessage(ctx, transcript);
   } catch (err) {
     console.error("Voice transcription failed:", err.message);
@@ -272,6 +270,8 @@ bot.on(["voice", "audio"], async (ctx) => {
     } catch {
       // ignore
     }
+  } finally {
+    stopTyping();
   }
 });
 
