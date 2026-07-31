@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { SUMMARY_MAX_WORDS } from "./constants.js";
 import { track } from "./lib/posthog.js";
 import { getCurrentCity } from "./lib/session.js";
 import { getLLMProvider } from "./lib/llm/index.js";
@@ -414,25 +415,42 @@ export async function summarizeConversation(
     .map((m) => `${m.role}: ${String(m.content || "").trim()}`)
     .join("\n");
 
-  const prompt = `Summarize the key facts, topics, and emotional context from this conversation chunk in 2-3 sentences, merging with the existing summary below if relevant.
+  const prompt = `Update the running conversation summary for a personal Telegram assistant.
+
+Merge the existing summary with the new messages. Keep only durable context:
+- ongoing topics and plans
+- unfinished asks / open loops
+- decisions and preferences stated
+- important people, places, dates, tools used
+
+Do NOT list every message. Drop small talk and one-off chatter.
+Write plain prose (no bullets). Target ~300–450 words max; shorter is fine if little happened.
+If the existing summary is empty, create a fresh concise summary from the new messages only.
 
 Existing summary:
 ${existingSummary?.trim() || "(none)"}
 
-New messages to summarize:
+New messages to fold in:
 ${lines}`;
 
   const raw = await callLlm(
     [{ role: "user", content: prompt }],
-    150,
+    700,
     0.2,
     TIMEOUT_MS,
     false,
     trackingId,
   );
 
-  const summary = cleanReply(raw.content);
-  return summary || existingSummary?.trim() || null;
+  let summary = cleanReply(raw.content);
+  if (!summary) return existingSummary?.trim() || null;
+
+  // Soft trim if the model overshoots the word budget.
+  const words = summary.split(/\s+/).filter(Boolean);
+  if (words.length > SUMMARY_MAX_WORDS) {
+    summary = words.slice(0, SUMMARY_MAX_WORDS).join(" ");
+  }
+  return summary;
 }
 
 export async function getChatReply(

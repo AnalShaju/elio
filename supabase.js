@@ -205,9 +205,10 @@ function isMissingColumnError(error) {
   );
 }
 
-// Optional columns on users — backward compatible if not migrated yet:
+// Conversation summary columns on users — backward compatible if not migrated yet:
 // ALTER TABLE users ADD COLUMN IF NOT EXISTS conversation_summary TEXT;
 // ALTER TABLE users ADD COLUMN IF NOT EXISTS summarized_message_count INTEGER DEFAULT 0;
+// Prompt uses summary + last SHORT_TERM_LIMIT messages; full messages table kept for debug.
 export async function getConversationSummary(chatId) {
   const id = String(chatId);
 
