@@ -1,4 +1,4 @@
-# Elio
+# elio
 
 Telegram personal assistant: chat, remember context, and act through connected tools (Calendar, Tasks, Docs, Drive, GitHub, web search).
 
