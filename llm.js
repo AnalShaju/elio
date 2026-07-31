@@ -581,7 +581,7 @@ function describeEvent(event) {
     case "name_known":
       return `The user asked what their name is. Their name is ${event.name}. Tell them naturally.`;
     case "welcome_new":
-      return `A new user just sent /start.${event.name ? ` You might call them ${event.name}.` : ""} Introduce yourself as Elio, their personal AI companion in Telegram. Mention briefly that you work with text for now (voice notes coming soon). Warm and short.`;
+      return `A new user just sent /start.${event.name ? ` You might call them ${event.name}.` : ""} Introduce yourself as Elio, their personal AI companion in Telegram. Mention briefly they can text or send voice notes. Warm and short.`;
     case "welcome_return":
       return `A returning user sent /start.${event.name ? ` Their name is ${event.name}.` : ""} Welcome them back naturally.`;
     case "voice_unsupported":

@@ -16,6 +16,11 @@ import {
   sendErrorReply,
   sendEventReply,
 } from "./lib/conversationManager.js";
+import {
+  downloadTelegramFile,
+  isVoiceTranscriptionConfigured,
+  transcribeAudioBuffer,
+} from "./lib/voiceTranscribe.js";
 import { ensureUser, getUserName } from "./supabase.js";
 
 dotenv.config();
@@ -165,8 +170,87 @@ registerCommands(
   },
 );
 
+/**
+ * Voice/audio → Groq Whisper text → same path as typed messages.
+ * Reply stays text-only (no TTS).
+ */
 bot.on(["voice", "audio"], async (ctx) => {
-  await sendMediaEventReply(ctx, { type: "voice_unsupported" });
+  const chatId = ctx.chat?.id;
+  const voice = ctx.message?.voice;
+  const audio = ctx.message?.audio;
+  const file = voice || audio;
+
+  if (!file?.file_id) {
+    try {
+      await ctx.reply(
+        "couldn't process that voice note — try sending it again?",
+      );
+    } catch {
+      // ignore send failures
+    }
+    return;
+  }
+
+  if (!isVoiceTranscriptionConfigured()) {
+    console.error("Voice note received but GROQ_API_KEY is missing");
+    try {
+      await ctx.reply(
+        "voice notes aren't set up on my side yet — type it out for now?",
+      );
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    await ctx.sendChatAction("typing");
+  } catch {
+    // optional
+  }
+
+  try {
+    const buffer = await downloadTelegramFile(ctx.telegram, file.file_id);
+    const filename = voice
+      ? "voice.ogg"
+      : audio?.file_name || "audio.ogg";
+    const mimeType = voice
+      ? "audio/ogg"
+      : audio?.mime_type || "audio/mpeg";
+
+    const transcript = await transcribeAudioBuffer(buffer, {
+      filename,
+      mimeType,
+    });
+
+    track("voice_transcribed", chatId, {
+      chars: transcript.length,
+      kind: voice ? "voice" : "audio",
+    });
+
+    // Same debounce + handleTextTurn path as typed text.
+    enqueueDebouncedMessage(ctx, transcript);
+  } catch (err) {
+    console.error("Voice transcription failed:", err.message);
+    track("error_occurred", chatId, {
+      where: "voice_transcribe",
+      message: err.message,
+    });
+
+    const unsupported =
+      /unsupported|invalid|format|codec|too large|empty audio/i.test(
+        String(err.message || ""),
+      );
+    try {
+      await ctx.reply(
+        unsupported
+          ? "couldn't process that voice message — try another note or type it?"
+          : "couldn't catch that voice note — try again in a sec?",
+      );
+    } catch {
+      // ignore
+    }
+  }
 });
 
 bot.on("photo", async (ctx) => {
