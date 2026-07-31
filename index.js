@@ -18,6 +18,8 @@ import {
 } from "./lib/conversationManager.js";
 import {
   downloadTelegramFile,
+  getWhisperLanguage,
+  getWhisperModel,
   isVoiceTranscriptionConfigured,
   transcribeAudioBuffer,
 } from "./lib/voiceTranscribe.js";
@@ -221,11 +223,25 @@ bot.on(["voice", "audio"], async (ctx) => {
     const transcript = await transcribeAudioBuffer(buffer, {
       filename,
       mimeType,
+      // Default English — prevents short EN clips being misread as KO/ZH/etc.
+      language: getWhisperLanguage(),
     });
+
+    console.log(
+      "Voice transcribed:",
+      JSON.stringify({
+        model: getWhisperModel(),
+        language: getWhisperLanguage() || "auto",
+        chars: transcript.length,
+        preview: transcript.slice(0, 80),
+      }),
+    );
 
     track("voice_transcribed", chatId, {
       chars: transcript.length,
       kind: voice ? "voice" : "audio",
+      language: getWhisperLanguage() || "auto",
+      model: getWhisperModel(),
     });
 
     // Same debounce + handleTextTurn path as typed text.
