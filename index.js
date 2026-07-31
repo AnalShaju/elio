@@ -1,9 +1,9 @@
 import express from "express";
 import { Telegraf } from "telegraf";
 import dotenv from "dotenv";
-import { track, shutdownAnalytics } from "./lib/posthog.js";
+import { track, shutdownAnalytics } from "./lib/services/posthog.js";
 import { registerBotMenu, registerCommands } from "./commands.js";
-import { loadConversationContext } from "./context.js";
+import { loadConversationContext } from "./lib/core/context.js";
 import { getLLMProvider } from "./lib/llm/index.js";
 import {
   fetchMemories,
@@ -15,16 +15,16 @@ import {
   resumePendingTasksAfterConnect,
   sendErrorReply,
   sendEventReply,
-} from "./lib/conversationManager.js";
-import { startChatActionPulse } from "./lib/chatActions.js";
+} from "./lib/core/conversationManager.js";
+import { startChatActionPulse } from "./lib/core/chatActions.js";
 import {
   downloadTelegramFile,
   getWhisperModel,
   isVoiceTranscriptionConfigured,
   resolveWhisperLanguage,
   transcribeAudioBuffer,
-} from "./lib/voiceTranscribe.js";
-import { ensureUser, getUserName } from "./supabase.js";
+} from "./lib/services/voiceTranscribe.js";
+import { ensureUser, getUserName } from "./lib/services/supabase.js";
 
 dotenv.config();
 

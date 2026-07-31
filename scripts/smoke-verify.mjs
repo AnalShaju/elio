@@ -73,14 +73,14 @@ async function main() {
   let tools, planner, llm, intentHints, memoryManager, contextBuilder, errors;
   try {
     tools = await import("../lib/tools/index.js");
-    planner = await import("../lib/planner.js");
-    llm = await import("../llm.js");
-    intentHints = await import("../lib/intentHints.js");
-    memoryManager = await import("../lib/memoryManager.js");
-    contextBuilder = await import("../lib/contextBuilder.js");
-    errors = await import("../lib/errors.js");
-    await import("../lib/conversationManager.js");
-    await import("../search.js");
+    planner = await import("../lib/core/planner.js");
+    llm = await import("../lib/services/llmReplies.js");
+    intentHints = await import("../lib/core/intentHints.js");
+    memoryManager = await import("../lib/core/memoryManager.js");
+    contextBuilder = await import("../lib/core/contextBuilder.js");
+    errors = await import("../lib/core/errors.js");
+    await import("../lib/core/conversationManager.js");
+    await import("../lib/services/search.js");
     await import("../commands.js");
     ok("module graph loads");
   } catch (err) {
@@ -218,7 +218,7 @@ async function main() {
   }
 
   // 8) Composio tools.get schemas (read-only)
-  const { composio } = await import("../lib/composio.js");
+  const { composio } = await import("../lib/integrations/composio.js");
   const smokeUserId = process.env.SMOKE_COMPOSIO_USER_ID || "smoke-verify-elio";
   if (!composio) {
     bad("Composio client", "not configured");

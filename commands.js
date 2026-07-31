@@ -1,8 +1,8 @@
-import { startGoogleCalendarConnect } from "./lib/calendarConnect.js";
-import { startGoogleTasksConnect } from "./lib/tasksConnect.js";
-import { startGoogleDocsConnect } from "./lib/docsConnect.js";
-import { startGithubConnect } from "./lib/githubConnect.js";
-import { startGoogleDriveConnect } from "./lib/driveConnect.js";
+import { startGoogleCalendarConnect } from "./lib/integrations/calendarConnect.js";
+import { startGoogleTasksConnect } from "./lib/integrations/tasksConnect.js";
+import { startGoogleDocsConnect } from "./lib/integrations/docsConnect.js";
+import { startGithubConnect } from "./lib/integrations/githubConnect.js";
+import { startGoogleDriveConnect } from "./lib/integrations/driveConnect.js";
 
 const HELP_REPLY =
   "i can chat, pull live info (weather/news/prices), remember useful stuff, and once linked — google calendar, tasks, docs, drive, and github.\n\n" +
