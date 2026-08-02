@@ -12,6 +12,7 @@ import {
   resumePendingDocsAfterConnect,
   resumePendingGdriveAfterConnect,
   resumePendingGithubAfterConnect,
+  resumePendingGmailAfterConnect,
   resumePendingTasksAfterConnect,
   sendErrorReply,
   sendEventReply,
@@ -25,6 +26,13 @@ import {
   transcribeAudioBuffer,
 } from "./lib/services/voiceTranscribe.js";
 import { ensureUser, getUserName } from "./lib/services/supabase.js";
+import {
+  ensureComposioTriggerWebhook,
+  parseWatchRepoArg,
+  rerunFailedJobsForAlert,
+  setCiAlertSender,
+} from "./lib/integrations/ciWatch.js";
+import { handleComposioTriggerWebhook } from "./lib/integrations/composioTriggerWebhook.js";
 
 dotenv.config();
 
@@ -166,6 +174,17 @@ registerCommands(
     if (!composioUserId) return;
     const base = await loadResumeContext(chatId, "drive");
     await resumePendingGdriveAfterConnect(ctx, started, {
+      chatId,
+      composioUserId,
+      ...base,
+    });
+  },
+  async (ctx, started) => {
+    const chatId = ctx.chat.id;
+    const composioUserId = ctx.from?.id != null ? String(ctx.from.id) : null;
+    if (!composioUserId) return;
+    const base = await loadResumeContext(chatId, "gmail");
+    await resumePendingGmailAfterConnect(ctx, started, {
       chatId,
       composioUserId,
       ...base,
@@ -323,11 +342,75 @@ bot.on("text", async (ctx) => {
   enqueueDebouncedMessage(ctx, ctx.message.text);
 });
 
+// Inline "Rerun failed jobs" from proactive CI alerts.
+bot.on("callback_query", async (ctx) => {
+  const data = String(ctx.callbackQuery?.data || "");
+  if (!data.startsWith("cir:")) {
+    try {
+      await ctx.answerCbQuery();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    await ctx.answerCbQuery("rerunning…");
+  } catch {
+    // ignore
+  }
+
+  const rest = data.slice(4);
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon < 0) {
+    await ctx.reply("couldn't parse that rerun button");
+    return;
+  }
+  const repoRef = rest.slice(0, lastColon);
+  const runId = rest.slice(lastColon + 1);
+  const parsed = parseWatchRepoArg(repoRef);
+  const userId = ctx.from?.id != null ? String(ctx.from.id) : null;
+  if (!parsed || !userId || !runId) {
+    await ctx.reply("couldn't parse that rerun button");
+    return;
+  }
+
+  try {
+    await rerunFailedJobsForAlert(
+      userId,
+      parsed.owner,
+      parsed.repo,
+      runId,
+    );
+    await ctx.reply(
+      `reran failed jobs on ${parsed.owner}/${parsed.repo} (run ${runId})`,
+      {
+        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
+      },
+    );
+  } catch (err) {
+    console.error("CI rerun callback failed:", err.message);
+    await ctx.reply("couldn't rerun those jobs — try asking me in chat?");
+  }
+});
+
+setCiAlertSender(async (chatId, text, extra = {}) => {
+  await bot.telegram.sendMessage(chatId, text, extra);
+});
+
 const app = express();
 
 app.get("/", (req, res) => {
   res.send("Elio is running!");
 });
+
+// Composio trigger ingress — raw body required for signature verification.
+app.post(
+  "/composio/triggers",
+  express.raw({ type: "*/*", limit: "2mb" }),
+  handleComposioTriggerWebhook,
+);
 
 app.use(bot.webhookCallback(WEBHOOK_PATH));
 
@@ -335,8 +418,10 @@ const server = app.listen(PORT, async () => {
   const webhookUrl = `${WEBHOOK_URL}${WEBHOOK_PATH}`;
   await bot.telegram.setWebhook(webhookUrl);
   await registerBotMenu(bot);
+  await ensureComposioTriggerWebhook(WEBHOOK_URL);
   console.log(`Elio running on port ${PORT}`);
   console.log(`Webhook: ${webhookUrl}`);
+  console.log(`Composio triggers: ${WEBHOOK_URL}/composio/triggers`);
 });
 
 server.on("error", (err) => {

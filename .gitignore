@@ -5,6 +5,9 @@ node_modules/
 .env.local
 .env.*.local
 
+# Local runtime state (CI watches, webhook secret cache)
+data/
+
 # Logs
 *.log
 npm-debug.log*

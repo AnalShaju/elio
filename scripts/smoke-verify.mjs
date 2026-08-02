@@ -43,16 +43,6 @@ const EXPECTED = {
     "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN",
     "GOOGLEDRIVE_TRASH_FILE",
   ],
-  github: [
-    "GITHUB_GET_THE_AUTHENTICATED_USER",
-    "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
-    "GITHUB_GET_A_REPOSITORY",
-    "GITHUB_CREATE_AN_ISSUE",
-    "GITHUB_CREATE_AN_ISSUE_COMMENT",
-    "GITHUB_CLOSE_ISSUE",
-    "GITHUB_LIST_PULL_REQUESTS",
-    "GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS",
-  ],
   drive: [
     "GOOGLEDRIVE_FIND_FILE",
     "GOOGLEDRIVE_GET_FILE_METADATA",
@@ -63,6 +53,50 @@ const EXPECTED = {
     "GOOGLEDRIVE_TRASH_FILE",
     "GOOGLEDRIVE_UNTRASH_FILE",
     "GOOGLEDRIVE_CREATE_PERMISSION",
+  ],
+  github: [
+    "GITHUB_GET_THE_AUTHENTICATED_USER",
+    "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
+    "GITHUB_GET_A_REPOSITORY",
+    "GITHUB_CREATE_AN_ISSUE",
+    "GITHUB_CREATE_AN_ISSUE_COMMENT",
+    "GITHUB_CLOSE_ISSUE",
+    "GITHUB_LIST_PULL_REQUESTS",
+    "GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS",
+    "GITHUB_LIST_REPOSITORY_WORKFLOWS",
+    "GITHUB_LIST_WORKFLOW_RUNS_FOR_A_REPOSITORY",
+    "GITHUB_LIST_WORKFLOW_RUNS_FOR_A_WORKFLOW",
+    "GITHUB_GET_A_WORKFLOW_RUN",
+    "GITHUB_LIST_JOBS_FOR_A_WORKFLOW_RUN",
+    "GITHUB_DOWNLOAD_WORKFLOW_RUN_LOGS",
+    "GITHUB_RE_RUN_FAILED_JOBS_FROM_A_WORKFLOW_RUN",
+    "GITHUB_RE_RUN_A_WORKFLOW",
+  ],
+  gmail: [
+    "GMAIL_GET_PROFILE",
+    "GMAIL_FETCH_EMAILS",
+    "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID",
+    "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
+    "GMAIL_LIST_THREADS",
+    "GMAIL_GET_ATTACHMENT",
+    "GMAIL_LIST_LABELS",
+    "GMAIL_SEND_EMAIL",
+    "GMAIL_CREATE_EMAIL_DRAFT",
+    "GMAIL_SEND_DRAFT",
+    "GMAIL_UPDATE_DRAFT",
+    "GMAIL_DELETE_DRAFT",
+    "GMAIL_LIST_DRAFTS",
+    "GMAIL_GET_DRAFT",
+    "GMAIL_REPLY_TO_THREAD",
+    "GMAIL_FORWARD_MESSAGE",
+    "GMAIL_DELETE_MESSAGE",
+    "GMAIL_MOVE_TO_TRASH",
+    "GMAIL_MOVE_THREAD_TO_TRASH",
+    "GMAIL_UNTRASH_MESSAGE",
+    "GMAIL_BATCH_MODIFY_MESSAGES",
+    "GMAIL_ADD_LABEL_TO_EMAIL",
+    "GMAIL_MODIFY_THREAD_LABELS",
+    "GMAIL_CREATE_LABEL",
   ],
   search: ["web_search"],
   account: ["get_connected_account_info"],
@@ -94,8 +128,9 @@ async function main() {
     ...EXPECTED.calendar,
     ...EXPECTED.tasks,
     ...EXPECTED.docs,
-    ...EXPECTED.github,
     ...EXPECTED.drive,
+    ...EXPECTED.github,
+    ...EXPECTED.gmail,
     ...EXPECTED.search,
     ...EXPECTED.account,
   ];
@@ -126,8 +161,9 @@ async function main() {
     "looksCalendarRelated",
     "looksTasksRelated",
     "looksDocsRelated",
-    "looksGithubRelated",
     "looksDriveRelated",
+    "looksGithubRelated",
+    "looksGmailRelated",
   ]) {
     if (typeof llm[fn] !== "function" || typeof intentHints[fn] !== "function") {
       bad(`intent hint ${fn}`, "not a function");
@@ -141,6 +177,56 @@ async function main() {
     ok("intent hints smoke");
   } else {
     bad("intent hints smoke", "unexpected classification");
+  }
+
+  // Action confirmation gate
+  try {
+    const confirm = await import("../lib/core/actionConfirm.js");
+    const mustConfirm = [
+      "GMAIL_SEND_EMAIL",
+      "GMAIL_REPLY_TO_THREAD",
+      "GMAIL_FORWARD_MESSAGE",
+      "GMAIL_BATCH_MODIFY_MESSAGES",
+      "GOOGLECALENDAR_CREATE_EVENT",
+      "GOOGLECALENDAR_DELETE_EVENT",
+      "GITHUB_CREATE_AN_ISSUE",
+      "GOOGLEDOCS_CREATE_DOCUMENT",
+      "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN",
+      "GOOGLEDRIVE_TRASH_FILE",
+    ];
+    const mustSkip = [
+      "GMAIL_FETCH_EMAILS",
+      "GOOGLECALENDAR_EVENTS_LIST",
+      "GITHUB_LIST_PULL_REQUESTS",
+      "web_search",
+      "get_connected_account_info",
+    ];
+    const okConfirm = mustConfirm.every((n) => confirm.requiresConfirmation(n));
+    const okSkip = mustSkip.every((n) => !confirm.requiresConfirmation(n));
+    const parseOk =
+      confirm.parseConfirmReply("yes") === "yes" &&
+      confirm.parseConfirmReply("Edit") === "edit" &&
+      confirm.parseConfirmReply("cancel") === "cancel";
+    const preview = confirm.buildActionPreview("GMAIL_SEND_EMAIL", {
+      recipient_email: "john@example.com",
+      subject: "Tomorrow's Meeting",
+      body: "Hi John,\n\nSee you tomorrow.",
+    });
+    const previewOk =
+      /john@example.com/i.test(preview) &&
+      /yes/i.test(preview) &&
+      /edit/i.test(preview) &&
+      /cancel/i.test(preview);
+    if (okConfirm && okSkip && parseOk && previewOk) {
+      ok("action confirm gate");
+    } else {
+      bad(
+        "action confirm gate",
+        `confirm=${okConfirm} skip=${okSkip} parse=${parseOk} preview=${previewOk}`,
+      );
+    }
+  } catch (err) {
+    bad("action confirm gate", err);
   }
 
   // 4) NeedsConnectError shape
