@@ -35,16 +35,7 @@ Gmail tools cover fetch/search/threads/attachments, send/draft/reply/forward, an
 ### GitHub
 
 1. `/connect_github` — link GitHub for repos, issues, PRs, Actions/CI
-2. Optional proactive CI: `/watch_ci owner/repo` (needs public `WEBHOOK_URL`)
-
-### Proactive CI alerts
-
-1. Connect GitHub: `/connect_github`
-2. Watch a repo: `/watch_ci owner/repo`
-3. Keep `WEBHOOK_URL` public (same ngrok/domain as Telegram)
-4. Optional: set `COMPOSIO_WEBHOOK_SECRET` in `.env` (otherwise Elio stores the secret under `data/`)
-
-When a watched workflow fails, Elio DMs you with a **Rerun failed jobs** button.
+2. Ask naturally: “why did CI fail”, “list open PRs”, “open an issue about …”
 
 ## How a message flows
 

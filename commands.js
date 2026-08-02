@@ -4,12 +4,6 @@ import { startGoogleDocsConnect } from "./lib/integrations/docsConnect.js";
 import { startGithubConnect } from "./lib/integrations/githubConnect.js";
 import { startGoogleDriveConnect } from "./lib/integrations/driveConnect.js";
 import { startGmailConnect } from "./lib/integrations/gmailConnect.js";
-import {
-  listWatches,
-  parseWatchRepoArg,
-  startWatchingCi,
-  stopWatchingCi,
-} from "./lib/integrations/ciWatch.js";
 
 const HELP_REPLY =
   "Elio is your personal assistant in Telegram — chat, remember useful stuff, and actually do things once your tools are linked.\n\n" +
@@ -17,7 +11,6 @@ const HELP_REPLY =
   "Docs & Drive: create a doc about the meeting · find my resume in Drive · trash that file\n" +
   "Gmail: summarize unread · search inbox · draft/send/reply/forward\n" +
   "GitHub: why did CI fail · list open PRs · open an issue\n\n" +
-  "Proactive CI: /watch_ci owner/repo · /watching_ci · /unwatch_ci\n\n" +
   "Connect: /connect_calendar · /connect_tasks · /connect_docs · /connect_drive · /connect_gmail · /connect_github · /about";
 
 const ABOUT_REPLY =
@@ -34,9 +27,6 @@ export async function registerBotMenu(bot) {
     { command: "connect_github", description: "Connect your GitHub" },
     { command: "connect_drive", description: "Connect your Google Drive" },
     { command: "connect_gmail", description: "Connect your Gmail" },
-    { command: "watch_ci", description: "Watch a repo for CI failures" },
-    { command: "unwatch_ci", description: "Stop watching a repo's CI" },
-    { command: "watching_ci", description: "List CI watches" },
   ]);
 }
 
@@ -393,85 +383,4 @@ export function registerCommands(
     }
   });
 
-  bot.command("watch_ci", async (ctx) => {
-    try {
-      const userId = String(ctx.from.id);
-      const arg = String(ctx.message?.text || "")
-        .replace(/^\/watch_ci(@\w+)?/i, "")
-        .trim();
-      const parsed = parseWatchRepoArg(arg);
-      if (!parsed) {
-        await ctx.reply("usage: /watch_ci owner/repo");
-        return;
-      }
-      const result = await startWatchingCi(userId, parsed.owner, parsed.repo);
-      if (result.error === "github_not_connected") {
-        await ctx.reply(
-          "link github first — /connect_github — then watch the repo",
-        );
-        return;
-      }
-      if (!result.ok) {
-        await ctx.reply(
-          `Couldn't start watching ${parsed.owner}/${parsed.repo} — try again?`,
-        );
-        return;
-      }
-      if (result.already) {
-        await ctx.reply(
-          `already watching ci on ${result.owner}/${result.repo}`,
-        );
-        return;
-      }
-      await ctx.reply(
-        `watching ci on ${result.owner}/${result.repo} — i'll ping you when a run fails`,
-      );
-    } catch (err) {
-      console.error("watch_ci failed:", err.message);
-      await sendErrorReply(ctx, "/watch_ci");
-    }
-  });
-
-  bot.command("unwatch_ci", async (ctx) => {
-    try {
-      const userId = String(ctx.from.id);
-      const arg = String(ctx.message?.text || "")
-        .replace(/^\/unwatch_ci(@\w+)?/i, "")
-        .trim();
-      const parsed = parseWatchRepoArg(arg);
-      if (!parsed) {
-        await ctx.reply("usage: /unwatch_ci owner/repo");
-        return;
-      }
-      const result = await stopWatchingCi(userId, parsed.owner, parsed.repo);
-      if (!result.ok) {
-        await ctx.reply(`wasn't watching ${parsed.owner}/${parsed.repo}`);
-        return;
-      }
-      await ctx.reply(`stopped watching ${result.owner}/${result.repo}`);
-    } catch (err) {
-      console.error("unwatch_ci failed:", err.message);
-      await sendErrorReply(ctx, "/unwatch_ci");
-    }
-  });
-
-  bot.command("watching_ci", async (ctx) => {
-    try {
-      const userId = String(ctx.from.id);
-      const watches = listWatches(userId);
-      if (!watches.length) {
-        await ctx.reply(
-          "not watching any repos yet — /watch_ci owner/repo to start",
-        );
-        return;
-      }
-      const lines = watches
-        .map((w) => `${w.owner}/${w.repo}`)
-        .join(" · ");
-      await ctx.reply(`watching ci on: ${lines}`);
-    } catch (err) {
-      console.error("watching_ci failed:", err.message);
-      await sendErrorReply(ctx, "/watching_ci");
-    }
-  });
 }

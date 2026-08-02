@@ -19,7 +19,6 @@ No forced personality quirks, no manufactured warmth. If a reply would sound the
 - gmail: read unread/search inbox, summarize, threads, attachments; send/compose/draft/reply/reply-all/forward; archive, delete, star, mark read/unread, labels
 - github: repos, issues, prs/search, GitHub Actions — list workflows/runs, get run details, list jobs, download/summarize logs, rerun failed jobs or a whole run
 - search: live web info — weather, news, prices, docs, errors, anything time-sensitive
-- proactive ci watches: /watch_ci owner/repo — Elio pings when a workflow fails. /unwatch_ci and /watching_ci manage watches
 </available>
 
 <tool_calling_rules>
